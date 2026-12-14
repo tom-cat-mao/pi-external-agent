@@ -14,6 +14,7 @@ import { StringEnum } from "@earendil-works/pi-ai";
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { readChunk } from "../artifacts.ts";
+import { formatModelResolveError, resolveModel, type ModelChoice } from "../model-resolve.ts";
 import { applyTemplate, loadTemplate } from "../templates.ts";
 import {
 	ADAPTERS,
@@ -121,6 +122,66 @@ const G_VERIFY_CLAIMS = "Treat external agent answers as claims to verify agains
  * brings the four back.
  */
 const LAZY_ACTIVATION_LINE = `On the first dispatch that runs, ${LAZY_TOOL_NAMES.join(", ")} become active automatically.`;
+
+interface PiModelLike {
+	id: string;
+	name?: string;
+	provider: string;
+}
+
+interface PiModelContext {
+	modelRegistry?: {
+		getAvailable?: () => PiModelLike[];
+	};
+}
+
+type PiModelResolution =
+	| { ok: true; resolved: string; requested: string }
+	| { ok: false; reason: "model-ambiguous" | "model-not-found"; message: string };
+
+/**
+ * Resolve a requested model for `pi` against the host's modelRegistry without
+ * spawning a subprocess. Falls back to pass-through when the host provides no
+ * model list (e.g. stubbed test hosts). Preserves an optional `:thinking` suffix.
+ */
+function resolvePiModel(model: string, ctx: unknown): PiModelResolution {
+	const available = (ctx as PiModelContext | undefined)?.modelRegistry?.getAvailable?.();
+	if (!Array.isArray(available) || available.length === 0) {
+		return { ok: true, resolved: model, requested: model };
+	}
+
+	let baseQuery = model;
+	let thinkingSuffix = "";
+	const colonIdx = model.lastIndexOf(":");
+	if (colonIdx > 0) {
+		const maybeLevel = model.slice(colonIdx + 1).toLowerCase();
+		if ((EFFORT_LEVELS as readonly string[]).includes(maybeLevel)) {
+			baseQuery = model.slice(0, colonIdx);
+			thinkingSuffix = `:${maybeLevel}`;
+		}
+	}
+
+	const choices: ModelChoice[] = available.map((entry) => ({
+		value: `${entry.provider}/${entry.id}`,
+		label: `${entry.provider}/${entry.id}`,
+		id: entry.id,
+		name: entry.name || entry.id,
+		provider: entry.provider,
+	}));
+	const resolved = resolveModel(baseQuery, choices);
+	if (resolved.ok) {
+		return {
+			ok: true,
+			resolved: thinkingSuffix ? `${resolved.choice.value}${thinkingSuffix}` : resolved.choice.value,
+			requested: model,
+		};
+	}
+	return {
+		ok: false,
+		reason: resolved.kind === "ambiguous" ? "model-ambiguous" : "model-not-found",
+		message: formatModelResolveError(resolved, { agent: "pi", totalChoices: choices.length }),
+	};
+}
 
 function steerResultText(task: Task, result: SteerResult): string {
 	if (!result.accepted) {
@@ -260,6 +321,21 @@ export function registerHubTools(pi: ExtensionAPI): void {
 				};
 			}
 
+			let dispatchModel = model;
+			let requestedModel: string | undefined;
+			if (agent === "pi" && model) {
+				const piModel = resolvePiModel(model, ctx);
+				if (!piModel.ok) {
+					meter.recordRefused(piModel.reason);
+					return {
+						content: [{ type: "text", text: `Refused: ${piModel.message}` }],
+						details: { refused: true },
+					};
+				}
+				dispatchModel = piModel.resolved;
+				requestedModel = piModel.requested;
+			}
+
 			// Archive root for settle-time finalize; ephemeral sessions leave it off.
 			try {
 				finalizeHooks.sessionDir = ctx.sessionManager.getSessionDir() ?? undefined;
@@ -298,10 +374,11 @@ export function registerHubTools(pi: ExtensionAPI): void {
 				taskCwd = worktree.path;
 			}
 
-			const task = startTask(agent, taskText, taskCwd, mode, notify, watchdogMs, model, effort, {
+			const task = startTask(agent, taskText, taskCwd, mode, notify, watchdogMs, dispatchModel, effort, {
 				templateLabel,
 				taskId: preallocatedId,
 				worktree,
+				requestedModel,
 				verifyCommand: typeof params.verify?.command === "string" ? params.verify.command : undefined,
 				verifyTimeoutSeconds:
 					typeof params.verify?.timeoutSeconds === "number" && Number.isFinite(params.verify.timeoutSeconds)
@@ -907,6 +984,19 @@ export function registerHubTools(pi: ExtensionAPI): void {
 					continue;
 				}
 
+				let dispatchModel = model;
+				let requestedModel: string | undefined;
+				if (agent === "pi" && model) {
+					const piModel = resolvePiModel(model, ctx);
+					if (!piModel.ok) {
+						meter.recordRefused(piModel.reason);
+						slots.push({ index, agent, reason: piModel.message, mode, cwd });
+						continue;
+					}
+					dispatchModel = piModel.resolved;
+					requestedModel = piModel.requested;
+				}
+
 				if (slotWorktree) {
 					const created = await createTaskWorktree(slotWorktree);
 					if (!created.ok) {
@@ -929,9 +1019,9 @@ export function registerHubTools(pi: ExtensionAPI): void {
 					mode,
 					"off",
 					DEFAULT_WATCHDOG_MS,
-					model,
+					dispatchModel,
 					effort,
-					{ ...extras, taskId: preallocatedId, worktree: slotWorktree },
+					{ ...extras, taskId: preallocatedId, worktree: slotWorktree, requestedModel },
 				);
 				if (boardFile) task.boardFile = boardFile;
 				slots.push({ index, agent, task, mode, cwd });

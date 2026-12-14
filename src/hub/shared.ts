@@ -186,6 +186,8 @@ export interface DispatchExtras {
 	taskId?: string;
 	/** Worktree this task was given (isolate); lands on the task and the receipt. */
 	worktree?: TaskWorktree;
+	/** Caller's original model string when fuzzy resolution rewrote it for dispatch. */
+	requestedModel?: string;
 }
 
 export interface TaskSnapshot {

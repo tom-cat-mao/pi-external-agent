@@ -64,6 +64,7 @@
 
 import { ADAPTERS, buildReadonlySettings, dshEffortToken, dshPermissionMode, type AgentId, type Effort, type Mode } from "../adapters.ts";
 import { dshOverlayPath, prepareDshLaunch, type DshProfile } from "../dsh-launch.ts";
+import { formatCandidateList, resolveModel, type ModelChoice } from "../model-resolve.ts";
 import type { SessionDriver } from "./base.ts";
 import { PiRpcDriver } from "./pi-rpc.ts";
 import { CodexAppServerDriver } from "./codex-app-server.ts";
@@ -181,36 +182,40 @@ function modelChoiceLabel(choice: AcpModelChoice): string {
 }
 
 /**
- * Resolve the public model string against what session/new advertised. The
- * opaque selector value is accepted exactly; otherwise a unique model name, or
- * a unique provider/model name, is accepted. Raw ids are never forwarded.
+ * Resolve the public model string against what session/new advertised. Tiered
+ * fuzzy matching accepts the exact opaque selector, unique name/provider/name,
+ * normalized/tail-segment matches, or unique multi-token matches, and fails
+ * closed on ambiguity. Raw ids are never forwarded.
  */
 function resolveModelChoice(configOptions: AcpConfigOption[], requested: string): AcpModelChoice {
 	const choices = modelChoices(configOptions);
 	if (choices.length === 0) {
 		throw new Error(`dsh session/new advertised no model choices; cannot forward model "${requested}"`);
 	}
-	const exact = choices.find((choice) => choice.value === requested);
-	if (exact) return exact;
-
-	const byName = choices.filter((choice) => choice.name === requested);
-	if (byName.length === 1) return byName[0];
-	if (byName.length > 1) {
+	const candidates: ModelChoice[] = choices.map((choice) => ({
+		value: choice.value,
+		label: modelChoiceLabel(choice),
+		name: choice.name,
+		provider: choice.provider,
+	}));
+	const resolved = resolveModel(requested, candidates);
+	if (resolved.ok) {
+		return {
+			value: resolved.choice.value,
+			name: resolved.choice.name ?? resolved.choice.label,
+			...(resolved.choice.provider ? { provider: resolved.choice.provider } : {}),
+		};
+	}
+	if (resolved.kind === "ambiguous") {
 		throw new Error(
-			`dsh model "${requested}" is ambiguous across providers (${byName.map(modelChoiceLabel).join(", ")}); ` +
+			`dsh model "${requested}" is ambiguous across providers (${formatCandidateList(resolved.matches)}); ` +
 				"pass provider/model or the exact advertised selector value",
 		);
 	}
-
-	const slash = requested.indexOf("/");
-	if (slash > 0 && slash < requested.length - 1) {
-		const provider = requested.slice(0, slash);
-		const model = requested.slice(slash + 1);
-		const qualified = choices.filter((choice) => choice.provider === provider && choice.name === model);
-		if (qualified.length === 1) return qualified[0];
-	}
-
-	throw new Error(`dsh does not advertise model "${requested}" for this session; available: ${choices.map(modelChoiceLabel).join(", ")}`);
+	const label = choices.length <= 10 ? "available" : "closest";
+	throw new Error(
+		`dsh does not advertise model "${requested}" for this session; ${label}: ${formatCandidateList(resolved.suggestions)}`,
+	);
 }
 
 function kimiEffortRefusal(token: string, offered: string[]): string {

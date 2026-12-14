@@ -42,9 +42,10 @@ tier vocabulary is `DSH_PERMISSION_MODE=read-only|workspace-write|danger-full-ac
 
 `session/new` advertises a `model` selector and, when the exact model supports
 reasoning, a `reasoning_effort` selector. The model argument may be the exact
-opaque advertised value, a unique model name, or a unique `provider/model` name;
-the extension sends only the advertised selector value. Ambiguous or unavailable
-models fail the session start.
+opaque advertised value, a unique model name or `provider/model` name, or a
+unique case-insensitive, tail-segment, or multi-token fuzzy match against the
+advertised catalog; the extension sends only the advertised selector value.
+Ambiguous or unavailable models fail the session start with candidates.
 
 The model is set first. The returned config options are authoritative for effort:
 the normalized extension level is mapped to dsh's token (`minimal` to `low`,
