@@ -885,6 +885,7 @@ function startPersistentTask(
 ): Task {
 	const adapter = ADAPTERS[agent];
 	const driver = SESSION_DRIVERS[agent]!();
+	const requestedModel = extras.requestedModel ?? model;
 	const dispatch = freezeDispatchReceipt({
 		version: 1,
 		executable: adapter.bin,
@@ -903,7 +904,14 @@ function startPersistentTask(
 		effectivePolicy: adapter.sessionPolicy?.(mode) ?? `${adapter.session?.steerNote ?? "session"} (persistent session)`,
 		readOnlyEnforcement: sessionReadOnlyEnforcement(agent, mode),
 		model: model
-			? { requested: model, forwarded: modelForwardedOnSession(agent), note: modelSessionNote(agent, model) }
+			? {
+					requested: requestedModel,
+					forwarded: modelForwardedOnSession(agent),
+					note:
+						requestedModel && requestedModel !== model
+							? `Resolved "${requestedModel}" -> "${model}"; ${modelSessionNote(agent, model)}`
+							: modelSessionNote(agent, model),
+				}
 			: { forwarded: false, note: "No model override requested; target CLI/config selects the model." },
 		effort: effort
 			? {
@@ -1136,6 +1144,7 @@ function startOneshotTask(
 		throw new Error(`Adapter ${agent} produced an invalid dispatch receipt.`);
 	}
 
+	const requestedModel = extras.requestedModel ?? model;
 	const dispatch = freezeDispatchReceipt({
 		version: 1,
 		executable: adapter.bin,
@@ -1151,7 +1160,14 @@ function startOneshotTask(
 		requestedMode: mode,
 		effectivePolicy: adapterDispatch.effectivePolicy,
 		readOnlyEnforcement: adapterDispatch.readOnlyEnforcement,
-		model: { ...adapterDispatch.model },
+		model:
+			model && requestedModel && requestedModel !== model
+				? {
+						...adapterDispatch.model,
+						requested: requestedModel,
+						note: `Resolved "${requestedModel}" -> "${model}"; ${adapterDispatch.model.note}`,
+					}
+				: { ...adapterDispatch.model },
 		effort: { ...adapterDispatch.effort },
 		notify,
 		watchdogMs,

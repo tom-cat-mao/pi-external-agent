@@ -614,6 +614,35 @@ test("dsh ACP session refuses an ambiguous or unknown model before the prompt", 
 	}
 });
 
+test("dsh ACP session resolves case-insensitive and multi-token fuzzy models", async () => {
+	for (const [requested, expected] of [
+		["ALPHA", JSON.stringify(["provider-a", "alpha"])],
+		["provider-b beta", JSON.stringify(["provider-b", "beta"])],
+	] as const) {
+		const home = makeHome();
+		const harness = makeHarness("dsh", { home });
+		try {
+			await harness.start({ mode: "yolo", model: requested });
+			await waitFor("the model set", () => ofKind(harness.records(), "set_config_option")[0]);
+			assert.equal(ofKind(harness.records(), "set_config_option")[0].value, expected);
+		} finally {
+			harness.stop();
+		}
+	}
+});
+
+test("dsh ACP session refuses an ambiguous fuzzy model before the prompt", async () => {
+	const home = makeHome();
+	const harness = makeHarness("dsh", { home });
+	try {
+		await assert.rejects(() => harness.start({ mode: "yolo", model: "provider-a" }), /ambiguous across providers/);
+		assert.deepEqual(ofKind(harness.records(), "set_config_option"), []);
+		assert.deepEqual(ofKind(harness.records(), "prompt"), []);
+	} finally {
+		harness.stop();
+	}
+});
+
 test("dsh ACP session refuses an effort the selected model does not advertise", async () => {
 	const home = makeHome();
 	const harness = makeHarness("dsh", { home, mockEnv: { DSH_MOCK_EFFORT_OPTIONS: JSON.stringify(["high", "max"]) } });
