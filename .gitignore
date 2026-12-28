@@ -12,3 +12,6 @@ bun.lock
 # Unreferenced local image drafts — commit explicitly with `git add -f` when one gets referenced
 *.png
 *.jpeg
+
+# Staged prebuilt pi-package build output (only git-tracked on pi-package branch)
+/dist-pi-package/
