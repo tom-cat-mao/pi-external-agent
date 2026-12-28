@@ -7,15 +7,16 @@ A [pi](https://github.com/earendil-works/pi) extension that lets pi dispatch cod
 ## Install
 
 ```bash
-# Pin a version (recommended; pi update leaves pinned installs alone)
-pi install git:github.com/tom-cat-mao/pi-external-agent@v0.11.0
-# Or track main
-pi install git:github.com/tom-cat-mao/pi-external-agent
+# Pinned prebuilt (pi update leaves tags alone); rolling @pi-package updates via pi update --extensions
+pi install git:github.com/tom-cat-mao/pi-external-agent@pi-v0.12.0
+pi install git:github.com/tom-cat-mao/pi-external-agent@pi-package
+# Source tag (loads TS source via pi's loader, not prebuilt JS)
+pi install git:github.com/tom-cat-mao/pi-external-agent@v0.12.0
 ```
 
-Requires pi ≥ 0.85 and whichever agent CLIs you want to drive (they don't all need to be installed). Qoder needs `qodercli` on `PATH`, signed in; steering additionally needs an announced stable qodercli ≥ 1.1.49 — see [docs/qoder.md](docs/qoder.md). dsh uses your dsh setup (`~/.dsh`); a scoped permission overlay pins each dispatch's tier, and readonly/write refuse to start when the composition cannot prove it. Models-page provider profiles don't apply to these runs, a plugin added in the web profile needs `dsh plugin --profile acp add <pkg>` to reach them, and the unused `~/.dsh-external-agent` directory is safe to delete.
+Requires pi ≥ 0.85 and whichever agent CLIs you want to drive (they don't all need to be installed). Switching channels (e.g. from `@v0.11.0` or `@main` to `@pi-v0.12.0`): run `pi remove <old-source>` first, then `pi install <new-source>`, and check `pi list`. Qoder needs `qodercli` on `PATH`, signed in; steering additionally needs an announced stable qodercli ≥ 1.1.49 — see [docs/qoder.md](docs/qoder.md). dsh uses your dsh setup (`~/.dsh`); a scoped permission overlay pins each dispatch's tier, and readonly/write refuse to start when the composition cannot prove it. Models-page provider profiles don't apply to these runs, a plugin added in the web profile needs `dsh plugin --profile acp add <pkg>` to reach them, and the unused `~/.dsh-external-agent` directory is safe to delete.
 
-Releases are published by tag: pushing `vX.Y.Z` runs the suite and typecheck, then creates the GitHub Release.
+Releases push a `vX.Y.Z` tag to publish the prebuilt `pi-package` branch, `pi-vX.Y.Z` install tag and GitHub Release — details in [docs/release.md](docs/release.md).
 
 ## Tools
 
@@ -58,8 +59,7 @@ All off by default; enable per call — `template` (output contract), `verify` (
 
 ## Documentation
 
-- [AGENTS.md](AGENTS.md) — repository layout, commands, invariants, documentation rules
-- [docs/architecture.md](docs/architecture.md) — dispatch flow, receipts, transports · [docs/adapters.md](docs/adapters.md) — per-CLI capability matrix · [docs/capabilities.md](docs/capabilities.md) — archive, verify, templates, relay, isolate, board, meter · [docs/prompt-surface.md](docs/prompt-surface.md) — tool-text layers and activation · [docs/qoder.md](docs/qoder.md) — Qoder stream-json contract · [docs/dsh.md](docs/dsh.md) — dsh shared home, permission overlay, ACP model/effort · [docs/kimi.md](docs/kimi.md) — kimi's ACP session, tiers, effort · [docs/fleet.md](docs/fleet.md) — fleet observability, model/context provenance · [.agents/notes/](.agents/notes/) — decision records
+- [AGENTS.md](AGENTS.md) — repository layout, commands, invariants, documentation rules · [docs/architecture.md](docs/architecture.md) — dispatch flow, receipts, transports · [docs/adapters.md](docs/adapters.md) — per-CLI capability matrix · [docs/capabilities.md](docs/capabilities.md) — archive, verify, templates, relay, isolate, board, meter · [docs/prompt-surface.md](docs/prompt-surface.md) — tool-text layers and activation · [docs/qoder.md](docs/qoder.md) — Qoder stream-json contract · [docs/dsh.md](docs/dsh.md) — dsh shared home, permission overlay, ACP model/effort · [docs/kimi.md](docs/kimi.md) — kimi's ACP session, tiers, effort · [docs/fleet.md](docs/fleet.md) — fleet observability, model/context provenance · [docs/release.md](docs/release.md) — prebuilt channels and releases · [.agents/notes/](.agents/notes/) — decision records
 
 ## Community
 

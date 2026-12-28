@@ -7,15 +7,16 @@
 ## 安装
 
 ```bash
-# 锁定版本（推荐，pi update 不会动它）
-pi install git:github.com/tom-cat-mao/pi-external-agent@v0.11.0
-# 或跟随 main 分支
-pi install git:github.com/tom-cat-mao/pi-external-agent
+# 预编译锁定版（推荐，pi update 不动 tag）；滚动版 @pi-package 用 pi update --extensions 更新
+pi install git:github.com/tom-cat-mao/pi-external-agent@pi-v0.12.0
+pi install git:github.com/tom-cat-mao/pi-external-agent@pi-package
+# 源码 tag（走源码：pi 加载 TS 源码，非预编译 JS）
+pi install git:github.com/tom-cat-mao/pi-external-agent@v0.12.0
 ```
 
-要求 pi ≥ 0.85，以及按需安装的各 agent CLI（不需要全部装齐）。Qoder 需要 `qodercli` 在 `PATH` 上并已登录；steer 还要求 CLI 声明的稳定版本 ≥ 1.1.49（见 [docs/qoder.md](docs/qoder.md)）。dsh 直接使用你自己的 dsh 环境（`~/.dsh`）；每次派发通过一份作用域内的 permission overlay 锁定档位，readonly/write 在无法证明权限边界时会拒绝启动。Models 页里的 provider 配置不适用于这些运行；web profile 里装的插件需用 `dsh plugin --profile acp add <pkg>` 才能进入扩展所用的 profile。旧布局遗留的 `~/.dsh-external-agent` 目录无人引用，可安全删除。
+要求 pi ≥ 0.85，以及按需安装的各 agent CLI（不需要全部装齐）。切换渠道（如从 `@v0.11.0` 或 `@main` 换到 `@pi-v0.12.0`）：先运行 `pi remove <旧来源>`，再 `pi install <新来源>`，并用 `pi list` 核对。Qoder 需要 `qodercli` 在 `PATH` 上并已登录；steer 还要求 CLI 声明的稳定版本 ≥ 1.1.49（见 [docs/qoder.md](docs/qoder.md)）。dsh 直接使用你自己的 dsh 环境（`~/.dsh`）；每次派发通过一份作用域内的 permission overlay 锁定档位，readonly/write 在无法证明权限边界时会拒绝启动。Models 页里的 provider 配置不适用于这些运行；web profile 里装的插件需用 `dsh plugin --profile acp add <pkg>` 才能进入扩展所用的 profile。旧布局遗留的 `~/.dsh-external-agent` 目录无人引用，可安全删除。
 
-发布由 tag 自动完成：推送 `vX.Y.Z` 后先跑测试与类型检查，通过即创建 GitHub Release。
+发布：推送 `vX.Y.Z` tag 会发布预编译 `pi-package` 分支、`pi-vX.Y.Z` 安装 tag 与 GitHub Release，详见 [docs/release.md](docs/release.md)。
 
 ## 工具
 
@@ -58,8 +59,7 @@ pi install git:github.com/tom-cat-mao/pi-external-agent
 
 ## 文档
 
-- [AGENTS.md](AGENTS.md) — 目录结构、命令、不变式、文档规则
-- [docs/architecture.md](docs/architecture.md) — 派发流程、回执、传输层 · [docs/adapters.md](docs/adapters.md) — 各 CLI 能力矩阵 · [docs/capabilities.md](docs/capabilities.md) — 归档、验收、模板、relay、隔离、证据板、计量 · [docs/prompt-surface.md](docs/prompt-surface.md) — 三层工具文本与激活 · [docs/qoder.md](docs/qoder.md) — Qoder stream-json 契约 · [docs/dsh.md](docs/dsh.md) — dsh 共享 home、permission overlay 与 ACP model/effort · [docs/kimi.md](docs/kimi.md) — kimi 的 ACP 会话、档位与 effort · [docs/fleet.md](docs/fleet.md) — 舰队观测、模型与上下文来源 · [.agents/notes/](.agents/notes/) — 决策记录
+- [AGENTS.md](AGENTS.md) — 目录结构、命令、不变式、文档规则 · [docs/architecture.md](docs/architecture.md) — 派发流程、回执、传输层 · [docs/adapters.md](docs/adapters.md) — 各 CLI 能力矩阵 · [docs/capabilities.md](docs/capabilities.md) — 归档、验收、模板、relay、隔离、证据板、计量 · [docs/prompt-surface.md](docs/prompt-surface.md) — 三层工具文本与激活 · [docs/qoder.md](docs/qoder.md) — Qoder stream-json 契约 · [docs/dsh.md](docs/dsh.md) — dsh 共享 home、permission overlay 与 ACP model/effort · [docs/kimi.md](docs/kimi.md) — kimi 的 ACP 会话、档位与 effort · [docs/fleet.md](docs/fleet.md) — 舰队观测、模型与上下文来源 · [docs/release.md](docs/release.md) — 预编译安装渠道与发版 · [.agents/notes/](.agents/notes/) — 决策记录
 
 ## 社区
 

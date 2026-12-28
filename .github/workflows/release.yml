@@ -1,12 +1,13 @@
 name: Release
 
-# A pushed v* tag is the release trigger: the gates below run against the tagged
-# commit and, only when they pass, the GitHub Release is published with notes
-# generated from the commits and PRs since the previous tag.
-#
-# workflow_dispatch exists for tags pushed before this workflow did, or for a
-# tag whose run was lost. Publishing is idempotent, so re-running either
-# trigger is safe: an existing Release is left untouched.
+# A pushed v* tag is the source release trigger and points at a source commit.
+# In addition to the GitHub Release on v<version>, every release publishes a
+# self-contained prebuilt JavaScript package (no src/*.ts, no local build step):
+#   - branch `pi-package`: rolling prebuilt install target updated by `pi update --extensions`
+#   - tag `pi-v<version>`: immutable pinned install tag for `pi install ...@pi-v<version>`
+# Both point at release commits whose tree contains ONLY staged files from
+# dist-pi-package/ — never src/ — and live on the `pi-package` branch history.
+# No separate release-trigger tag namespace exists: v* tags are the only trigger.
 
 on:
   push:
@@ -14,21 +15,22 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Existing tag to publish, e.g. v0.6.1
+        description: Existing tag to publish, e.g. v0.12.0
         required: true
         type: string
+
+permissions:
+  contents: write
 
 jobs:
   release:
     runs-on: ubuntu-latest
-    # Creating the Release is the only write this workflow performs; every
-    # scope left unlisted here is none.
     permissions:
       contents: write
-    # The probe-then-create pair is not atomic, so serialise both triggers on
-    # the tag under release instead of racing them.
+    # One fixed concurrency group across ALL runs serialises every push to the
+    # `pi-package` branch and `pi-v*` tags, regardless of tag. Never per-tag.
     concurrency:
-      group: release-${{ inputs.tag || github.ref_name }}
+      group: pi-package-release
       cancel-in-progress: false
     steps:
       - uses: actions/checkout@v7
@@ -41,50 +43,204 @@ jobs:
 
       - uses: actions/setup-node@v7
         with:
-          # The declared engines floor, and what .github/workflows/ci.yml runs;
-          # node --test strips types natively here, so the .ts suite runs as-is.
           node-version: 22
           cache: npm
 
-      - name: Resolve the target tag
+      - name: Install dependencies
+        run: npm ci
+        shell: bash
+
+      - name: Resolve and validate target tag
         id: target
+        shell: bash
         env:
-          # Passed through the environment, never interpolated into the script.
-          INPUT_TAG: ${{ inputs.tag }}
+          # Passed through env, never interpolated directly into bash source.
+          INPUT_TAG: ${{ inputs.tag || github.ref_name }}
+          REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          tag="${INPUT_TAG:-$GITHUB_REF_NAME}"
-          case "$tag" in
-            v[0-9]*) ;;
-            *) echo "::error::'$tag' is not a v* version tag"; exit 1 ;;
-          esac
-          if ! git rev-parse --verify --quiet "refs/tags/$tag^{commit}" >/dev/null; then
-            echo "::error::tag '$tag' does not exist in this repository"; exit 1
+          TAG="$INPUT_TAG"
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::'$TAG' is not a valid v<version> tag"
+            exit 1
           fi
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          VERSION="${TAG#v}"
+          PKG_VERSION="$(node -p "require('./package.json').version")"
+          if [ "$VERSION" != "$PKG_VERSION" ]; then
+            echo "::error::Tag $TAG version $VERSION does not match package.json version $PKG_VERSION"
+            exit 1
+          fi
+          if ! git rev-parse --verify --quiet "refs/tags/$TAG^{commit}" >/dev/null; then
+            echo "::error::Tag $TAG does not exist in this repository"
+            exit 1
+          fi
+          {
+            echo "tag=$TAG"
+            echo "version=$VERSION"
+            echo "install_tag=pi-v$VERSION"
+          } >> "$GITHUB_OUTPUT"
 
-      - run: npm ci
+      - name: Typecheck
+        run: npm run typecheck
+        shell: bash
 
       - name: Test
         run: node --test "test/**/*.test.ts"
+        shell: bash
 
-      - name: Typecheck
-        run: npx tsc --noEmit
+      - name: Build staged prebuilt package
+        run: node scripts/build-pi-package-release.mjs --out dist-pi-package
+        shell: bash
 
-      - name: Publish the release
+      - name: Smoke test staged package
+        run: node scripts/smoke-pi-package-release.mjs --dir dist-pi-package
+        shell: bash
+
+      - name: Pack tarball asset and checksum
+        shell: bash
+        env:
+          VERSION: ${{ steps.target.outputs.version }}
+        run: |
+          set -euo pipefail
+          # Keep .tgz outside dist-pi-package/ so tarballs are never committed to pi-package.
+          PACK_DIR="$RUNNER_TEMP/pi-package-pack"
+          rm -rf "$PACK_DIR"
+          mkdir -p "$PACK_DIR"
+          (cd dist-pi-package && npm pack --pack-destination "$PACK_DIR")
+          TARBALL="$(find "$PACK_DIR" -maxdepth 1 -type f -name '*.tgz' -print -quit)"
+          if [ -z "$TARBALL" ]; then
+            echo "::error::npm pack produced no tarball"
+            exit 1
+          fi
+          BASE="$(basename "$TARBALL")"
+          (cd "$PACK_DIR" && sha256sum "$BASE" > "$BASE.sha256")
+
+      - name: Publish pi-package branch and install tag
+        shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ steps.target.outputs.tag }}
+          VERSION: ${{ steps.target.outputs.version }}
+          INSTALL_TAG: ${{ steps.target.outputs.install_tag }}
+          REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            echo "Release $TAG already exists; nothing to publish."
-            exit 0
-          fi
-          if [ "$GITHUB_EVENT_NAME" = "push" ]; then
-            gh release create "$TAG" --generate-notes --verify-tag --latest
+          gh auth setup-git
+          # Work in a fresh temp repo so $GITHUB_WORKSPACE (the source tag checkout) is untouched.
+          WORK="$(mktemp -d)"
+          trap 'rm -rf "$WORK"' EXIT
+          cd "$WORK"
+          git init -q
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+
+          BRANCH_EXISTS=false
+          if git fetch -q --no-tags origin refs/heads/pi-package; then
+            BRANCH_EXISTS=true
+            git checkout -q -b pi-package FETCH_HEAD
+            git rm -rq --ignore-unmatch .
+            find . -mindepth 1 -maxdepth 1 ! -name .git -exec rm -rf {} +
           else
-            # Backfilling an older tag must not move the "Latest" pointer; gh's
-            # default (date and version) decides whether it deserves it.
-            gh release create "$TAG" --generate-notes --verify-tag
+            git checkout -q --orphan pi-package
           fi
+          cp -R "$GITHUB_WORKSPACE/dist-pi-package/." .
+          git add -A
+
+          # Only commit when the staged tree changed; release commits live on pi-package history.
+          if [ "$BRANCH_EXISTS" = true ] && git diff --cached --quiet; then
+            echo "pi-package content unchanged; reusing $(git rev-parse HEAD)"
+          else
+            git commit -q -m "release: pi-package ${VERSION}"
+          fi
+
+          # Immutability check happens BEFORE any push: an existing install tag may only
+          # be reused when its tree matches the tree we are about to publish.
+          REMOTE_TAG="$(git ls-remote --tags origin "refs/tags/${INSTALL_TAG}")"
+          TAG_OK=false
+          if [ -n "$REMOTE_TAG" ]; then
+            git fetch -q origin "refs/tags/${INSTALL_TAG}:refs/tags/${INSTALL_TAG}"
+            REMOTE_TREE="$(git rev-parse "refs/tags/${INSTALL_TAG}^{tree}")"
+            LOCAL_TREE="$(git rev-parse "HEAD^{tree}")"
+            if [ "$REMOTE_TREE" != "$LOCAL_TREE" ]; then
+              echo "::error::Install tag ${INSTALL_TAG} already exists with different content; bump version."
+              exit 1
+            fi
+            TAG_OK=true
+          fi
+
+          # Fast-forward ONLY. Force-push is never used: pi-package must remain an append-only
+          # history so existing clones and pi's git cache never have their branch rewritten.
+          git push origin HEAD:refs/heads/pi-package
+
+          if [ "$TAG_OK" != true ]; then
+            # Annotated tag on the release commit (branch HEAD), never on the source tag commit.
+            git tag -a "$INSTALL_TAG" -m "pi-package ${VERSION}"
+            git push origin "refs/tags/${INSTALL_TAG}:refs/tags/${INSTALL_TAG}"
+          fi
+
+          REMOTE_BRANCH_SHA="$(git ls-remote origin refs/heads/pi-package | cut -f1)"
+          if [ "$REMOTE_BRANCH_SHA" != "$(git rev-parse HEAD)" ]; then
+            echo "::error::pi-package branch tip does not match published release commit"
+            exit 1
+          fi
+
+          {
+            echo "### Prebuilt Pi package published"
+            echo ""
+            echo '```bash'
+            echo "pi install git:github.com/${GITHUB_REPOSITORY}@${INSTALL_TAG}"
+            echo "pi install git:github.com/${GITHUB_REPOSITORY}@pi-package"
+            echo '```'
+            echo ""
+            echo "Pinned install tag \`${INSTALL_TAG}\` and rolling branch \`pi-package\` point to prebuilt JS release commits."
+            echo "Source tag \`${TAG}\` remains on the TypeScript source commit."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Create or update GitHub Release with assets
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.target.outputs.tag }}
+          VERSION: ${{ steps.target.outputs.version }}
+          INSTALL_TAG: ${{ steps.target.outputs.install_tag }}
+          IS_PUSH: ${{ github.event_name == 'push' }}
+        run: |
+          set -euo pipefail
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            if [ "$IS_PUSH" = "true" ]; then
+              gh release create "$TAG" --generate-notes --verify-tag --latest
+            else
+              # Backfilling via workflow_dispatch must not move the "Latest" pointer.
+              gh release create "$TAG" --generate-notes --verify-tag
+            fi
+          fi
+
+          BODY_FILE="$(mktemp)"
+          trap 'rm -f "$BODY_FILE"' EXIT
+          gh release view "$TAG" --json body --jq .body > "$BODY_FILE"
+          if ! grep -q '<!-- pi-package-install -->' "$BODY_FILE"; then
+            {
+              echo ""
+              echo "<!-- pi-package-install -->"
+              echo "## Prebuilt Pi package"
+              echo ""
+              echo "Install prebuilt JavaScript (no local build, no npm registry package):"
+              echo ""
+              echo '```bash'
+              echo "pi install git:github.com/${GITHUB_REPOSITORY}@${INSTALL_TAG}"
+              echo "pi install git:github.com/${GITHUB_REPOSITORY}@pi-package"
+              echo '```'
+              echo ""
+              echo "The source tag \`@${TAG}\` runs TypeScript source; \`@${INSTALL_TAG}\` and \`@pi-package\` run prebuilt JavaScript (rolling updates via \`pi update --extensions\`)."
+            } >> "$BODY_FILE"
+            gh release edit "$TAG" --notes-file "$BODY_FILE"
+          fi
+
+          PACK_DIR="$RUNNER_TEMP/pi-package-pack"
+          TARBALL="$(find "$PACK_DIR" -maxdepth 1 -type f -name '*.tgz' -print -quit)"
+          if [ -z "$TARBALL" ]; then
+            echo "::error::Missing packed tarball in $PACK_DIR"
+            exit 1
+          fi
+          gh release upload "$TAG" "$TARBALL" "${TARBALL}.sha256" --clobber
