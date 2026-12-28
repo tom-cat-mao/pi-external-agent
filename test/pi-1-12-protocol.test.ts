@@ -492,19 +492,52 @@ test("PiRpcDriver rejects prompt and followUp handled dispositions without spuri
 		},
 	);
 
-	// Busy fallback: prompt fails -> follow_up queues; a handled follow_up also rejects.
+	// Idle preflight failure on follow-up prompt (e.g. compaction): rejects with the
+	// real error, NEVER falls back to bare follow_up (which would sit queued forever),
+	// and restores driver.active to false so no turn hangs in active state.
 	await withMockPi(
 		{
-			prompt: [{}, { success: false, error: "busy" }, { success: false, error: "busy" }],
-			follow_up: [{ data: { disposition: "handled" } }, { data: { disposition: "queued" } }],
+			prompt: [
+				{
+					steps: [
+						{ reply: { data: { disposition: "started" } } },
+						{ send: { type: "agent_start" } },
+						{ send: { type: "agent_settled", aborted: false } },
+					],
+				},
+				{ success: false, error: "Cannot submit a prompt while compaction is in progress. Wait for compaction to finish and retry." },
+			],
+		},
+		async ({ driver, logPath, outcomes }) => {
+			await driver.start(START_INPUT);
+			await waitUntil(() => outcomes.length === 1);
+			await assert.rejects(driver.followUp("during compaction"), /compaction is in progress/);
+			const frames = readLog(logPath);
+			assert.equal(frames.filter((f) => f.type === "follow_up").length, 0, "never sends bare follow_up");
+			const prompts = frames.filter((f) => f.type === "prompt");
+			assert.equal(prompts.length, 2);
+			assert.equal(prompts[1]!.streamingBehavior, "followUp");
+			assert.equal(outcomes.length, 1, "failed handoff does not emit a spurious turn settle");
+			const steerAfter = await driver.steer("not running");
+			assert.equal(steerAfter.accepted, false, "driver.active restored to idle after failed handoff");
+		},
+	);
+
+	// Busy session: prompt with streamingBehavior followUp queues into live run and resolves.
+	await withMockPi(
+		{
+			prompt: [{}, { data: { disposition: "queued" } }],
+			steer: [{ data: { disposition: "queued" } }],
 		},
 		async ({ driver, logPath }) => {
 			await driver.start(START_INPUT);
-			await assert.rejects(driver.followUp("queued one"), /handled/);
-			await driver.followUp("queued two");
-			const types = readLog(logPath).map((f) => f.type);
-			assert.deepEqual(types.slice(0, 5), ["get_state", "prompt", "prompt", "follow_up", "prompt"]);
-			assert.ok(types.includes("follow_up"));
+			await driver.followUp("queued via streamingBehavior");
+			const frames = readLog(logPath);
+			assert.equal(frames.filter((f) => f.type === "follow_up").length, 0);
+			const prompts = frames.filter((f) => f.type === "prompt");
+			assert.equal(prompts[1]!.streamingBehavior, "followUp");
+			const steerNow = await driver.steer("still busy");
+			assert.equal(steerNow.accepted, true, "queued follow-up leaves driver active");
 		},
 	);
 });
@@ -576,4 +609,65 @@ test("PiRpcDriver process exit mid-turn settles failed once, never done", async 
 			assert.ok(outcomes[0]!.error);
 		},
 	);
+});
+
+test("PiRpcDriver preserves a concurrent cancel() issued during prompt preflight (0.85-style agent_settled)", async () => {
+	await withMockPi(
+		{
+			prompt: [
+				{
+					steps: [
+						{ delayMs: 250 },
+						{ reply: { data: { disposition: "started" } } },
+						{ send: { type: "agent_start" } },
+						{ send: { type: "turn_start" } },
+						{ send: { type: "agent_settled" } },
+					],
+				},
+			],
+			abort: [{ data: { ok: true } }],
+		},
+		async ({ driver, logPath, outcomes }) => {
+			const startPromise = driver.start(START_INPUT);
+			await waitUntil(() => readLog(logPath).some((f) => f.type === "prompt"));
+			// cancel() runs while prompt preflight response is still 200ms away:
+			// its abort command replies before the prompt response arrives.
+			await driver.cancel();
+			await startPromise;
+			await waitUntil(() => outcomes.length === 1);
+			assert.equal(outcomes[0]!.status, "cancelled", "cancelRequested must not be cleared after await prompt");
+		},
+	);
+});
+
+test("PiRpcDriver followUp rejection preserves concurrent cancel flag when run did not start", async () => {
+	await withMockPi(
+		{
+			prompt: [{}, { success: false, error: "preflight rejected" }],
+		},
+		async ({ driver, logPath, outcomes }) => {
+			await driver.start(START_INPUT);
+			// Simulate first run already settled locally (idle session) before follow-up.
+			driver["active"] = false;
+			const framesBefore = readLog(logPath).length;
+			await assert.rejects(driver.followUp("will fail"), /preflight rejected/);
+			// An idle session that also got cancel() during handoff stays inactive and steer-refusing.
+			const steerRes = await driver.steer("no");
+			assert.equal(steerRes.accepted, false);
+			const frames = readLog(logPath).slice(framesBefore);
+			assert.ok(frames.some((f) => f.type === "prompt" && f.streamingBehavior === "followUp"));
+			assert.equal(frames.filter((f) => f.type === "follow_up").length, 0);
+			assert.equal(outcomes.length, 0);
+		},
+	);
+});
+
+test("PiRpcDriver rejects start promptly when child exits cleanly before answering get_state (no 5s/20s timer hang)", async () => {
+	await withMockPi({ get_state: { steps: [{ exit: 0 }] } }, async ({ driver, outcomes }) => {
+		const t0 = Date.now();
+		await assert.rejects(driver.start(START_INPUT), /exited|closed|rejected|not running/i);
+		const elapsed = Date.now() - t0;
+		assert.ok(elapsed < 2_000, `start rejection took too long after clean child exit: ${elapsed}ms`);
+		assert.equal(outcomes.length, 0);
+	});
 });

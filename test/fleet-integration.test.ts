@@ -544,3 +544,24 @@ test("follow-up tool and relay paths use runFollowUpTurn and report already-sett
 	assert.match(resultText(relayRejected), new RegExp(`${id} did not take the relay as a follow-up: nope`));
 	assert.equal(task.state, "done");
 });
+
+test("fleet: start rejection after onExit does not overwrite spawnError or run finalize twice", async () => {
+	const handle = createMockSessionHandle();
+	let task!: import("../src/hub/shared.ts").Task;
+	let capturedFinalize: Promise<void> | undefined;
+	handle.driver.start = async () => {
+		await Promise.resolve();
+		task.stderr = "child stderr root cause";
+		handle.emitExit(1);
+		capturedFinalize = task.finalizePromise;
+		throw new Error("late start rejection");
+	};
+	SESSION_DRIVERS.pi = (() => handle.driver) as typeof SESSION_DRIVERS.pi;
+	task = reg.startTask("pi", "fails at start", tmpRoot, "readonly", "off", 0);
+	await task.finalizePromise;
+	await flushMicrotasks();
+	assert.equal(task.state, "failed");
+	assert.equal(task.spawnError, "child stderr root cause");
+	assert.equal(task.finalizePromise, capturedFinalize, "startFinalize must not run twice");
+	assert.equal(task.sessionAlive, false);
+});

@@ -996,12 +996,16 @@ function startPersistentTask(
 			task.dispatch = freezeDispatchReceipt({ ...task.dispatch, argv: driver.argv });
 		})
 		.catch((err) => {
-			task.state = "failed";
-			task.endedAt = Date.now();
+			// onExit or a concurrent stop may already have settled the task: never
+			// overwrite that outcome or run startFinalize a second time.
+			if (task.state === "running") {
+				task.state = "failed";
+				task.endedAt = Date.now();
+				task.spawnError = err instanceof Error ? err.message : String(err);
+				startFinalize(task);
+			}
 			task.sessionAlive = false;
-			task.spawnError = err instanceof Error ? err.message : String(err);
 			driver.kill();
-			startFinalize(task);
 			notifyFleetChanged();
 		});
 
@@ -1111,9 +1115,9 @@ function settlePersistentTask(task: Task, outcome: { status: "done" | "failed" |
  * it is kept alive for IDLE_REAP_MS and then killed. Timers are unref'd: an
  * idle session must never be the reason the process stays up.
  */
-function scheduleIdleReap(task: Task): void {
+function scheduleIdleReap(task: Task, delayMs = IDLE_REAP_MS): void {
 	clearIdleReap(task);
-	task.idleReapTimer = setTimeout(() => reclaimSession(task), IDLE_REAP_MS);
+	task.idleReapTimer = setTimeout(() => reclaimSession(task), Math.max(0, delayMs));
 	task.idleReapTimer.unref?.();
 }
 
@@ -1198,7 +1202,10 @@ export async function runFollowUpTurn(task: Task, message: string): Promise<void
 			task.lastMeaningfulEventAt = prior.lastMeaningfulEventAt;
 			task.watchdogNotices = prior.watchdogNotices;
 			clearIdleReap(task);
-			if (task.sessionAlive && driver.alive) scheduleIdleReap(task);
+			if (task.sessionAlive && driver.alive) {
+				const base = typeof prior.endedAt === "number" ? prior.endedAt : prior.lastEventAt;
+				scheduleIdleReap(task, base + IDLE_REAP_MS - Date.now());
+			}
 		}
 		notifyFleetChanged();
 		throw err;

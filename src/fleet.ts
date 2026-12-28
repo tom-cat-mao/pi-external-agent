@@ -93,13 +93,15 @@ export function sessionBucketOf(task: Task): FleetBucket {
  * then `"default"` when neither is known. Never invents a model identifier.
  */
 export function modelDisplayOf(task: Task): { label: string; source: FleetModelSource; requested?: string } {
+	const clean = (value: string): string => escapeTerminalControls(value).replace(/\s+/g, " ").trim();
 	const modelReceipt = task.dispatch?.model;
 	const requested =
 		modelReceipt && modelReceipt.forwarded && typeof modelReceipt.requested === "string" && modelReceipt.requested
-			? modelReceipt.requested
+			? clean(modelReceipt.requested)
 			: undefined;
-	const live = task.driver?.currentModel ?? task.observedModel;
-	if (typeof live === "string" && live) {
+	const liveRaw = task.driver?.currentModel ?? task.observedModel;
+	const live = typeof liveRaw === "string" && liveRaw ? clean(liveRaw) : "";
+	if (live) {
 		return { label: live, source: "observed", ...(requested ? { requested } : {}) };
 	}
 	if (requested) return { label: requested, source: "requested", requested };

@@ -196,6 +196,7 @@ interface FakeTuiHost {
 	setWidgetCalls: Array<{ key: string; isMount: boolean }>;
 	setStatusCalls: Array<{ key: string; value: string | undefined }>;
 	components: Array<{ render(width: number): readonly string[]; dispose(): void; invalidate(): void }>;
+	mountedWidgets: Map<string, { render(width: number): readonly string[]; dispose(): void; invalidate(): void }>;
 	requestRenderCount: () => number;
 }
 
@@ -203,6 +204,7 @@ function makeFakeTuiHost(): FakeTuiHost {
 	const setWidgetCalls: Array<{ key: string; isMount: boolean }> = [];
 	const setStatusCalls: Array<{ key: string; value: string | undefined }> = [];
 	const components: FakeTuiHost["components"] = [];
+	const mountedWidgets = new Map<string, FakeTuiHost["components"][number]>();
 	let renders = 0;
 	const fakeTui = {
 		terminal: { rows: 30 },
@@ -214,10 +216,18 @@ function makeFakeTuiHost(): FakeTuiHost {
 		setWidget(key: string, content: unknown, _opts?: unknown) {
 			const isMount = typeof content === "function";
 			setWidgetCalls.push({ key, isMount });
+			// Mirrors pi InteractiveMode.removeExisting: delete/dispose existing key
+			// on both unmount and replacement so map size reflects live widgets.
+			const previous = mountedWidgets.get(key);
+			if (previous) {
+				previous.dispose();
+				mountedWidgets.delete(key);
+			}
 			if (isMount) {
 				const factory = content as (t: unknown, th: FleetTheme) => Component & { dispose(): void };
 				const comp = factory(fakeTui, plainTheme);
 				components.push(comp);
+				mountedWidgets.set(key, comp);
 			}
 		},
 		setStatus(key: string, value: string | undefined) {
@@ -229,6 +239,7 @@ function makeFakeTuiHost(): FakeTuiHost {
 		setWidgetCalls,
 		setStatusCalls,
 		components,
+		mountedWidgets,
 		requestRenderCount: () => renders,
 	};
 }
@@ -278,6 +289,7 @@ test("controller mounts once in auto, coalesces notify storms, unmounts on ended
 	await flushMicrotasks();
 	const unmountCalls = host.setWidgetCalls.filter((c) => c.key === FLEET_WIDGET_KEY && !c.isMount);
 	assert.equal(unmountCalls.length, 1);
+	assert.equal(host.mountedWidgets.size, 0, "auto-hide unmount deletes widget from host map");
 	assert.equal(host.setWidgetCalls.filter((c) => c.isMount).length, 1);
 	assert.match(String(host.setStatusCalls.at(-1)!.value), /ended/);
 
@@ -308,12 +320,16 @@ test("controller mounts once in auto, coalesces notify storms, unmounts on ended
 	assert.equal(host.setWidgetCalls.length, wBefore);
 	assert.equal(host.setStatusCalls.length, sBefore);
 	assert.equal(taskRegistry.notifyFleet, undefined);
-	assert.ok(beforeShutdownWidget < wBefore || wBefore > 0);
-	assert.ok(sBefore >= beforeShutdownStatus);
+	assert.ok(beforeShutdownWidget > 0 && wBefore >= beforeShutdownWidget);
+	assert.ok(sBefore > beforeShutdownStatus, "re-activation before reload updated status line");
+	const staleWidgetBeforeReload = host.mountedWidgets.get(FLEET_WIDGET_KEY);
+	assert.ok(staleWidgetBeforeReload, "host widget map holds pre-reload widget until host clears or replaces it");
 
 	s.onSessionStart(host.ctx);
 	assert.equal(taskRegistry.notifyFleet !== undefined, true);
 	assert.equal(host.setWidgetCalls.filter((c) => c.isMount).length, mountCountBeforeReload + 1);
+	assert.equal(host.mountedWidgets.size, 1, "after reload remount exactly one live widget exists in host map");
+	assert.notEqual(host.mountedWidgets.get(FLEET_WIDGET_KEY), staleWidgetBeforeReload, "remount replaced stale widget instance");
 	s.onSessionShutdown({ reason: "quit" });
 });
 

@@ -13,7 +13,6 @@ import { keepAwakeWhileRunning } from "../keep-awake.ts";
 const MAX_STDERR_CHARS = 8_000;
 export const HANDSHAKE_TIMEOUT_MS = 30_000;
 export const COMMAND_TIMEOUT_MS = 20_000;
-/** Grace period after agent_end before settling, for pi builds without agent_settled. */
 export const MAX_THOUGHT_CHARS = 1_500;
 
 export type SteerResult = { accepted: true; note?: string } | { accepted: false; reason: string };

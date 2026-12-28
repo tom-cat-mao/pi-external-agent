@@ -43,6 +43,7 @@ export class PiRpcDriver extends StdioProcess implements SessionDriver {
 	private commandSeq = 0;
 	private active = false;
 	private cancelRequested = false;
+	private runSeq = 0;
 	private modelSeen: string | undefined;
 	private contextWindowSeen: number | undefined;
 	private contextTokensSeen: number | undefined;
@@ -83,46 +84,58 @@ export class PiRpcDriver extends StdioProcess implements SessionDriver {
 
 	async start(input: SessionStartInput): Promise<void> {
 		this.spawnProcess(ADAPTERS.pi.bin, this.buildArgv(input), input.cwd);
-		// get_state is answered immediately by pi's RPC loop and returns the actual
-		// selected model (including child defaults) plus its contextWindow.
-		// Best-effort: an older/failed get_state never blocks the first prompt.
+		// Pre-prompt 5s-capped best-effort get_state learns the resolved model (even
+		// when --model was omitted) and its contextWindow; post-settle refreshes are
+		// fire-and-forget. Neither blocks a running turn.
 		const state = await this.command({ type: "get_state" }, 5_000).catch(() => undefined);
 		if (state?.success) this.applyState(state.data);
+		if (!this.alive || this.cancelRequested) {
+			throw new Error(this.spawnError ?? "pi rpc session closed before the prompt could be sent");
+		}
 
-		// The argv prompt is ignored in rpc mode; the task goes in over stdin.
-		const res = await this.command({ type: "prompt", message: input.task });
-		if (!res.success) {
-			throw new Error(`pi rpc rejected the prompt: ${res.error ?? this.spawnError ?? "unknown error"}`);
-		}
-		if (res.data?.disposition === "handled") {
-			throw new Error("pi rpc handled the prompt as a command/input-hook without running a model turn");
-		}
+		// Arm turn state BEFORE sending prompt: stdout lines in one chunk are
+		// processed synchronously before promise continuations, and pi emits
+		// preflight response then agent_start/turn_start immediately after.
 		this.cancelRequested = false;
 		this.lastStopReason = undefined;
 		this.lastErrorMessage = undefined;
 		this.markActive();
+		const runSeqBefore = this.runSeq;
+		const res = await this.command({ type: "prompt", message: input.task });
+		if (!res.success || res.data?.disposition === "handled") {
+			// Preflight failed (or prompt was handled without a run): no run started,
+			// so deactivate locally and let the caller report the failure once.
+			if (this.runSeq === runSeqBefore) this.active = false;
+			if (!res.success) {
+				throw new Error(`pi rpc rejected the prompt: ${res.error ?? this.spawnError ?? "unknown error"}`);
+			}
+			throw new Error("pi rpc handled the prompt as a command/input-hook without running a model turn");
+		}
 	}
 
 	async followUp(message: string): Promise<void> {
-		// `follow_up` on pi queues for after the current run — on an idle session
-		// it would sit in the queue until a prompt starts — so `prompt` goes first
-		// and `follow_up` is only the busy-session fallback.
-		const res = await this.command({ type: "prompt", message });
-		if (res.success) {
-			if (res.data?.disposition === "handled") {
-				throw new Error("pi rpc handled the follow-up as a command/input-hook without running a model turn");
-			}
-		} else {
-			const queued = await this.command({ type: "follow_up", message });
-			if (!queued.success) throw new Error(`pi rpc rejected the follow-up: ${queued.error ?? "unknown error"}`);
-			if (queued.data?.disposition === "handled") {
-				throw new Error("pi rpc handled the follow-up as a command/input-hook without running a model turn");
-			}
-		}
+		const wasActive = this.active;
+		const runSeqBefore = this.runSeq;
 		this.cancelRequested = false;
 		this.lastStopReason = undefined;
 		this.lastErrorMessage = undefined;
 		this.markActive();
+
+		// `prompt` with streamingBehavior "followUp" starts a run on an idle session
+		// and queues into a live run (supported since pi 0.85). Preflight failures
+		// (compaction in progress, no model/auth) return success:false WITHOUT a run
+		// — never fall back to bare `follow_up`, which only enqueues on an idle session
+		// and can sit there forever with no run to drain it.
+		const res = await this.command({ type: "prompt", message, streamingBehavior: "followUp" });
+		if (!res.success || res.data?.disposition === "handled") {
+			// Restore prior local active flag only if no new run started meanwhile,
+			// and never touch cancelRequested after send (a concurrent cancel owns it).
+			if (this.runSeq === runSeqBefore) this.active = wasActive;
+			if (res.data?.disposition === "handled") {
+				throw new Error("pi rpc handled the follow-up as a command/input-hook without running a model turn");
+			}
+			throw new Error(`pi rpc rejected the follow-up: ${res.error ?? this.spawnError ?? "unknown error"}`);
+		}
 	}
 
 	async steer(message: string): Promise<SteerResult> {
@@ -157,14 +170,15 @@ export class PiRpcDriver extends StdioProcess implements SessionDriver {
 	private command(cmd: Record<string, unknown>, timeoutMs = COMMAND_TIMEOUT_MS): Promise<PiCommandResponse> {
 		const id = `c${++this.commandSeq}`;
 		return new Promise((resolve) => {
-			if (!this.alive && this.spawnError) {
-				resolve({ success: false, error: this.spawnError });
+			if (!this.alive) {
+				resolve({ success: false, error: this.spawnError ?? "session process is not running" });
 				return;
 			}
 			const timer = setTimeout(() => {
 				this.waiters.delete(id);
 				resolve({ success: false, error: `timed out after ${Math.round(timeoutMs / 1000)}s` });
 			}, timeoutMs);
+			timer.unref?.();
 			this.waiters.set(id, { resolve, timer });
 			this.writeLine({ ...cmd, id });
 		});
@@ -245,6 +259,7 @@ export class PiRpcDriver extends StdioProcess implements SessionDriver {
 		// Lifecycle: settle ONLY on agent_settled. agent_end can precede overflow
 		// compaction and auto-continuation even when willRetry is false; settling
 		// on a grace timer after agent_end cut live runs short.
+		if (obj.type === "agent_start") this.runSeq += 1;
 		if (obj.type === "agent_start" || obj.type === "turn_start") {
 			this.lastStopReason = undefined;
 			this.lastErrorMessage = undefined;
