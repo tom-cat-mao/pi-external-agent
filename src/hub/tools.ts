@@ -559,7 +559,7 @@ export function registerHubTools(pi: ExtensionAPI): void {
 			const fleet = buildFleetSnapshot(tasks.values(), (id) => meter.totalsFor(id));
 			const lines = [...tasks.values()].flatMap((t) => {
 				const model = modelDisplayOf(t);
-				const modelPart = `model ${model.label}${model.source === "requested" ? " (requested)" : ""}`;
+				const modelPart = `model ${escapeTerminalControls(model.label)}${model.source === "requested" ? " (requested)" : ""}`;
 				const line = `${summarize(t)} — ${t.agent} [${sessionBucketOf(t)} · ${modelPart}]: ${taskPromptPreview(t.brief ?? t.task, 80)}`;
 				return t.worktree ? [line, `  worktree: ${t.worktree.path} (branch ${t.worktree.branch})`] : [line];
 			});

@@ -128,34 +128,36 @@ export function detailReport(task: Task, tailCount: number): string {
 				? `session: alive (external_agent_follow_up once settled; ${steering})`
 				: "session: reclaimed — follow-ups are refused, dispatch a new task",
 		);
-		const bucket = sessionBucketOf(task);
-		if (bucket === "active") {
-			lines.push(`session state: active — running a turn${task.driver?.isCompacting ? " (compacting)" : ""}`);
-		} else if (bucket === "inactive") {
-			const idleRemainingMs = Math.max(0, (task.endedAt ?? task.lastEventAt) + IDLE_REAP_MS - Date.now());
-			lines.push(
-				`session state: inactive — alive idle session, follow-up ready, reclaims in ${fmtDuration(idleRemainingMs)}`,
-			);
-		} else {
-			lines.push(`session state: ended — session/process closed`);
-		}
-		const model = modelDisplayOf(task);
-		const modelLabel = escapeTerminalControls(model.label);
-		const provenance =
-			model.source === "observed"
-				? " (reported by CLI)"
-				: model.source === "requested"
-					? " (requested, not yet confirmed by CLI)"
-					: " (CLI default not yet reported)";
-		const requestedNote =
-			model.requested && model.requested !== model.label
-				? ` · requested: ${escapeTerminalControls(model.requested)}`
-				: "";
-		lines.push(`model: ${modelLabel}${provenance}${requestedNote}`);
-		const ctxLabel = formatContextLabel(task.driver?.contextTokens ?? task.contextTokens, task.driver?.contextWindow);
-		if (ctxLabel) lines.push(`context: ${ctxLabel}`);
 		if (task.relaysReceived > 0) lines.push(`relays received: ${task.relaysReceived}`);
 	}
+
+	// Transport-agnostic fleet lines: one-shot tasks get model/context too.
+	const bucket = sessionBucketOf(task);
+	if (bucket === "active") {
+		lines.push(`session state: active — running a turn${task.driver?.isCompacting ? " (compacting)" : ""}`);
+	} else if (bucket === "inactive") {
+		const idleRemainingMs = Math.max(0, (task.endedAt ?? task.lastEventAt) + IDLE_REAP_MS - Date.now());
+		lines.push(
+			`session state: inactive — alive idle session, follow-up ready, reclaims in ${fmtDuration(idleRemainingMs)}`,
+		);
+	} else {
+		lines.push(`session state: ended — session/process closed`);
+	}
+	const model = modelDisplayOf(task);
+	const modelLabel = escapeTerminalControls(model.label);
+	const provenance =
+		model.source === "observed"
+			? " (reported by CLI)"
+			: model.source === "requested"
+				? " (requested, not yet confirmed by CLI)"
+				: " (CLI default not yet reported)";
+	const requestedNote =
+		model.requested && model.requested !== model.label
+			? ` · requested: ${escapeTerminalControls(model.requested)}`
+			: "";
+	lines.push(`model: ${modelLabel}${provenance}${requestedNote}`);
+	const ctxLabel = formatContextLabel(task.driver?.contextTokens ?? task.contextTokens, task.driver?.contextWindow);
+	if (ctxLabel) lines.push(`context: ${ctxLabel}`);
 
 	const errs = errorsOf(task);
 	if (errs) lines.push(`agent errors: ${errs}`);
