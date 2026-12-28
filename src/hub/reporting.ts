@@ -15,8 +15,8 @@ import { ADAPTERS, AGENT_IDS, type AgentId, type Mode } from "../adapters.ts";
 import { placeholderFor, readChunk } from "../artifacts.ts";
 import { SESSION_DRIVERS, hasSessionDriver } from "../drivers/index.ts";
 import { applyTemplate, loadTemplate } from "../templates.ts";
+import { formatContextLabel, modelDisplayOf, sessionBucketOf } from "../fleet.ts";
 import {
-	beginFollowUpTurn,
 	effortForwardedOnSession,
 	effortSessionNote,
 	modelForwardedOnSession,
@@ -25,6 +25,7 @@ import {
 	pushEvent,
 	requireCapableTask,
 	retainedWorktreesLine,
+	runFollowUpTurn,
 	tasks,
 	verifyLine,
 } from "./registry.ts";
@@ -127,6 +128,32 @@ export function detailReport(task: Task, tailCount: number): string {
 				? `session: alive (external_agent_follow_up once settled; ${steering})`
 				: "session: reclaimed — follow-ups are refused, dispatch a new task",
 		);
+		const bucket = sessionBucketOf(task);
+		if (bucket === "active") {
+			lines.push(`session state: active — running a turn${task.driver?.isCompacting ? " (compacting)" : ""}`);
+		} else if (bucket === "inactive") {
+			const idleRemainingMs = Math.max(0, (task.endedAt ?? task.lastEventAt) + IDLE_REAP_MS - Date.now());
+			lines.push(
+				`session state: inactive — alive idle session, follow-up ready, reclaims in ${fmtDuration(idleRemainingMs)}`,
+			);
+		} else {
+			lines.push(`session state: ended — session/process closed`);
+		}
+		const model = modelDisplayOf(task);
+		const modelLabel = escapeTerminalControls(model.label);
+		const provenance =
+			model.source === "observed"
+				? " (reported by CLI)"
+				: model.source === "requested"
+					? " (requested, not yet confirmed by CLI)"
+					: " (CLI default not yet reported)";
+		const requestedNote =
+			model.requested && model.requested !== model.label
+				? ` · requested: ${escapeTerminalControls(model.requested)}`
+				: "";
+		lines.push(`model: ${modelLabel}${provenance}${requestedNote}`);
+		const ctxLabel = formatContextLabel(task.driver?.contextTokens ?? task.contextTokens, task.driver?.contextWindow);
+		if (ctxLabel) lines.push(`context: ${ctxLabel}`);
 		if (task.relaysReceived > 0) lines.push(`relays received: ${task.relaysReceived}`);
 	}
 
@@ -604,11 +631,10 @@ export async function relayAnswerToTask(params: Record<string, unknown>): Promis
 		note = result.note;
 	} else {
 		try {
-			await target.driver!.followUp(envelope.text);
+			await runFollowUpTurn(target, envelope.text);
 		} catch (err) {
 			return refuse(`${target.id} did not take the relay as a follow-up: ${err instanceof Error ? err.message : String(err)}`, { via });
 		}
-		beginFollowUpTurn(target);
 	}
 	target.relayDepth = Math.max(target.relayDepth, source.relayDepth + 1);
 	target.relaysReceived += 1;

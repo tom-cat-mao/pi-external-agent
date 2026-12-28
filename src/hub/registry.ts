@@ -69,7 +69,7 @@ import {
 	type VerifyResult,
 	type WorktreeRef,
 } from "./shared.ts";
-import { createMeter, type MeterSnapshot, type UsageSample } from "../meter.ts";
+import { createMeter, type Meter, type MeterSnapshot, type UsageSample } from "../meter.ts";
 
 const TASK_REGISTRY_KEY = Symbol.for("pi.external-agent.task-registry.v1");
 
@@ -96,8 +96,36 @@ function getTaskRegistry(): SharedTaskRegistry {
 export const taskRegistry = getTaskRegistry();
 export const tasks = taskRegistry.tasks;
 
-/** CLI-reported usage/cost accounting; "as reported by the target CLI", never billing. */
-export const meter = createMeter();
+/** Session-scoped meter: survives /reload on taskRegistry, replaced on a new session. */
+function currentMeter(): Meter {
+	return (taskRegistry.meter ??= createMeter());
+}
+
+/**
+ * Stable facade so module-level imports stay live across /reload, while the
+ * underlying accumulator follows the session's lifetime on taskRegistry.
+ */
+export const meter: Meter = {
+	record: (taskId, sample) => currentMeter().record(taskId, sample),
+	snapshot: () => currentMeter().snapshot(),
+	recordDispatch: (taskId) => currentMeter().recordDispatch(taskId),
+	recordRefused: (reason) => currentMeter().recordRefused(reason),
+	totalsFor: (taskId) => currentMeter().totalsFor(taskId),
+};
+
+let fleetNotifyScheduled = false;
+export function notifyFleetChanged(): void {
+	if (fleetNotifyScheduled) return;
+	fleetNotifyScheduled = true;
+	queueMicrotask(() => {
+		fleetNotifyScheduled = false;
+		try {
+			taskRegistry.notifyFleet?.();
+		} catch {
+			/* UI callback must never break hub state */
+		}
+	});
+}
 
 /**
  * Host capabilities the module-level settle paths cannot see on their own: the
@@ -111,8 +139,10 @@ export const finalizeHooks: {
 } = {};
 
 /** Feed every parsed usage/cost event into the meter, regardless of event kind. */
-function meterUsageEvent(taskId: string, event: AgentEvent): void {
-	const sample: UsageSample = { source: "cli-reported" };
+function meterUsageEvent(task: Task, event: AgentEvent): void {
+	// Detached pre-shutdown tasks and adapter-refusal rows never touch the meter.
+	if (tasks.get(task.id) !== task || task.dispatched === false) return;
+	const sample: UsageSample = { source: task.agent };
 	if (event.usage) {
 		sample.in = event.usage.in;
 		sample.out = event.usage.out;
@@ -120,7 +150,7 @@ function meterUsageEvent(taskId: string, event: AgentEvent): void {
 	}
 	if (typeof event.costUsd === "number") sample.costUsd = event.costUsd;
 	if (sample.in === undefined && sample.out === undefined && sample.cached === undefined && sample.costUsd === undefined) return;
-	meter.record(taskId, sample);
+	meter.record(task.id, sample);
 }
 export function nextId(agent: AgentId): string {
 	taskRegistry.sequence += 1;
@@ -814,6 +844,7 @@ function createTask(
 		transport,
 		answerStartIndex: 0,
 		sessionAlive: transport === "persistent",
+		dispatched: false,
 		startedAt,
 		lastEventAt: startedAt,
 		lastMeaningfulEventAt: startedAt,
@@ -831,6 +862,7 @@ function createTask(
 		relaysReceived: 0,
 	};
 	tasks.set(task.id, task);
+	notifyFleetChanged();
 	// Dispatch counting belongs to the start paths, not here: a task can be
 	// created and immediately refused (AdapterDispatch.refusal), and a refused
 	// dispatch never ran — see startOneshotTask.
@@ -860,6 +892,7 @@ function applyExtras(task: Task, extras: DispatchExtras): void {
 	if (extras.verifyCommand) task.verifyCommand = extras.verifyCommand;
 	if (extras.verifyTimeoutSeconds !== undefined) task.verifyTimeoutSeconds = extras.verifyTimeoutSeconds;
 	if (extras.worktree) task.worktree = extras.worktree;
+	if (extras.brief !== undefined) task.brief = extras.brief;
 }
 
 /** The receipt's copy of a worktree reference: path/branch/base, never live diff state. */
@@ -952,6 +985,7 @@ function startPersistentTask(
 			if (!task.spawnError) task.spawnError = task.stderr.trim().slice(0, 500) || undefined;
 			startFinalize(task);
 		}
+		notifyFleetChanged();
 	});
 
 	driver
@@ -968,6 +1002,7 @@ function startPersistentTask(
 			task.spawnError = err instanceof Error ? err.message : String(err);
 			driver.kill();
 			startFinalize(task);
+			notifyFleetChanged();
 		});
 
 	return task;
@@ -1042,7 +1077,16 @@ export function pushEvent(task: Task, event: AgentEvent): void {
 	}
 	task.lastEventAt = now;
 	task.eventSeq += 1;
-	meterUsageEvent(task.id, event);
+	let modelChanged = false;
+	if (typeof event.model === "string" && event.model) {
+		modelChanged = task.observedModel !== event.model;
+		task.observedModel = event.model;
+	}
+	if (typeof event.contextTokens === "number" && Number.isFinite(event.contextTokens)) {
+		task.contextTokens = event.contextTokens;
+	}
+	meterUsageEvent(task, event);
+	if (modelChanged || event.kind === "error") notifyFleetChanged();
 }
 
 function settlePersistentTask(task: Task, outcome: { status: "done" | "failed" | "cancelled"; error?: string }): void {
@@ -1055,9 +1099,11 @@ function settlePersistentTask(task: Task, outcome: { status: "done" | "failed" |
 	// session around for a follow-up.
 	if (task.state === "stopped") {
 		reclaimSession(task);
+		notifyFleetChanged();
 		return;
 	}
 	scheduleIdleReap(task);
+	notifyFleetChanged();
 }
 
 /**
@@ -1082,7 +1128,16 @@ function reclaimSession(task: Task): void {
 	clearIdleReap(task);
 	if (!task.sessionAlive) return;
 	task.sessionAlive = false;
+	notifyFleetChanged();
 	task.driver?.kill();
+}
+
+/** Close an idle persistent session without dropping its task row or history. */
+export function closeIdleSession(task: Task): boolean {
+	if (tasks.get(task.id) !== task) return false;
+	if (task.state === "running" || !task.sessionAlive || task.driver?.alive === false) return false;
+	reclaimSession(task);
+	return true;
 }
 
 /**
@@ -1104,6 +1159,50 @@ export function beginFollowUpTurn(task: Task): void {
 	task.lastMeaningfulEventAt = now;
 	task.watchdogNotices = 0;
 	clearIdleReap(task);
+	notifyFleetChanged();
+}
+
+/**
+ * Start a follow-up turn and await the protocol handoff without losing a turn
+ * that settles before followUp resolves, nor clobbering a concurrent settle
+ * when the handoff rejects. Only a rejection with no intervening events and
+ * still-running state rolls back to the prior settled snapshot.
+ */
+export async function runFollowUpTurn(task: Task, message: string): Promise<void> {
+	if (!task.driver) throw new Error("no session driver");
+	const driver = task.driver;
+	const prior = {
+		state: task.state,
+		endedAt: task.endedAt,
+		notified: task.notified,
+		exitCode: task.exitCode,
+		spawnError: task.spawnError,
+		answerStartIndex: task.answerStartIndex,
+		lastEventAt: task.lastEventAt,
+		lastMeaningfulEventAt: task.lastMeaningfulEventAt,
+		watchdogNotices: task.watchdogNotices,
+	};
+	const seqBefore = task.eventSeq;
+	beginFollowUpTurn(task);
+	try {
+		await driver.followUp(message);
+	} catch (err) {
+		if (task.state === "running" && task.eventSeq === seqBefore) {
+			task.state = prior.state;
+			task.endedAt = prior.endedAt;
+			task.notified = prior.notified;
+			task.exitCode = prior.exitCode;
+			task.spawnError = prior.spawnError;
+			task.answerStartIndex = prior.answerStartIndex;
+			task.lastEventAt = prior.lastEventAt;
+			task.lastMeaningfulEventAt = prior.lastMeaningfulEventAt;
+			task.watchdogNotices = prior.watchdogNotices;
+			clearIdleReap(task);
+			if (task.sessionAlive && driver.alive) scheduleIdleReap(task);
+		}
+		notifyFleetChanged();
+		throw err;
+	}
 }
 
 /**
@@ -1120,6 +1219,7 @@ function failBeforeStart(task: Task, reason: string): Task {
 	task.spawnError = reason;
 	task.notified = true;
 	task.finalizePromise = Promise.resolve();
+	notifyFleetChanged();
 	return task;
 }
 
@@ -1228,6 +1328,7 @@ function startOneshotTask(
 		task.endedAt = Date.now();
 		task.spawnError = err.message;
 		startFinalize(task);
+		notifyFleetChanged();
 	});
 
 	let buffer = "";
@@ -1263,11 +1364,13 @@ function startOneshotTask(
 		if (task.state === "stopped") {
 			// An explicit stop is something the model already knows about; no callback.
 			task.notified = true;
+			notifyFleetChanged();
 			return;
 		}
 		// An agent can exit 0 and still have reported an error event, so check both.
 		task.state = code === 0 && !errorsOf(task) ? "done" : "failed";
 		startFinalize(task);
+		notifyFleetChanged();
 	});
 
 	return task;
@@ -1292,6 +1395,7 @@ export function stopTask(task: Task): boolean {
 				}, CANCEL_ESCALATE_MS).unref?.();
 			});
 		task.notified = true;
+		notifyFleetChanged();
 		return true;
 	}
 	if (!task.proc) return false;
@@ -1311,6 +1415,7 @@ export function stopTask(task: Task): boolean {
 	} catch {
 		return false;
 	}
+	notifyFleetChanged();
 	return true;
 }
 // ---------------------------------------------------------------------------
@@ -1497,10 +1602,12 @@ function activateLazyTools(): boolean {
  * spawn has still been dispatched, exactly as the meter reads it.
  */
 function recordDispatch(task: Task): void {
+	task.dispatched = true;
 	meter.recordDispatch(task.id);
 	// The activating dispatch's own result announces the four, whichever tool ran
 	// it: the flag rides that task to its result builder (hub/reporting.ts).
 	if (activateLazyTools()) task.activatedNow = true;
+	notifyFleetChanged();
 }
 
 /**
@@ -1553,13 +1660,17 @@ export function sessionStarted(pi: ExtensionAPI, event?: Pick<SessionStartEvent,
 	for (const task of tasks.values()) {
 		if (!task.notified && task.state !== "running") notifyTaskSettled(task);
 	}
+	notifyFleetChanged();
 }
 
 /** Drop this session's callbacks; a reload keeps the registry and the timer. */
 export function sessionShutdown(event: SessionShutdownEvent): void {
 	taskRegistry.notifySettled = undefined;
 	taskRegistry.notifyWatchdog = undefined;
+	taskRegistry.notifyFleet = undefined;
 	if (event.reason === "reload") return;
+	taskRegistry.meter = undefined;
+	taskRegistry.fleetWidgetMode = undefined;
 	if (taskRegistry.watchdogTimer) {
 		clearInterval(taskRegistry.watchdogTimer);
 		taskRegistry.watchdogTimer = undefined;
