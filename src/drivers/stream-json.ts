@@ -46,6 +46,17 @@ import {
  *   - effort levels: low|medium|high|xhigh|max (no ultracode in pi domain)
  *   - permission tiers map directly: dontAsk/acceptEdits/bypassPermissions
  */
+function contextWindowFromModelUsage(obj: any, model: string | undefined): number | undefined {
+	const usage = obj?.modelUsage;
+	if (!usage || typeof usage !== "object" || Array.isArray(usage)) return undefined;
+	const entries = Object.entries(usage).filter(([key]) => key !== QODER_SYNTHETIC_MODEL);
+	if (entries.length === 0) return undefined;
+	const chosen = (model ? entries.find(([key]) => key === model) : undefined) ?? entries[0];
+	const record = chosen[1] as Record<string, unknown> | undefined;
+	const raw = record?.contextWindow ?? record?.context_window;
+	return typeof raw === "number" && raw > 0 ? raw : undefined;
+}
+
 export class ClaudeStreamJsonDriver extends StdioProcess implements SessionDriver {
 	readonly cwdForwardedToCli = false;
 	readonly stdinFormat = "stream-json";
@@ -60,6 +71,15 @@ export class ClaudeStreamJsonDriver extends StdioProcess implements SessionDrive
 	private bootFailure: string | undefined;
 	private truncated = false;
 	private initVersion: string | undefined;
+	private modelSeen: string | undefined;
+	private contextWindowSeen: number | undefined;
+
+	get currentModel(): string | undefined {
+		return this.modelSeen;
+	}
+	get contextWindow(): number | undefined {
+		return this.contextWindowSeen;
+	}
 	private mode: Mode = "yolo";
 	private initResolve: (() => void) | undefined;
 	private initReject: ((err: Error) => void) | undefined;
@@ -199,10 +219,14 @@ export class ClaudeStreamJsonDriver extends StdioProcess implements SessionDrive
 
 		// initialize handshake via control_response or system/init event
 		if (obj.type === "system" && obj.subtype === "init") {
+			if (typeof obj.model === "string" && obj.model && obj.model !== QODER_SYNTHETIC_MODEL) this.modelSeen = obj.model;
 			this.initResolve?.();
 			return;
 		}
 		if (obj.type === "assistant" && obj.parent_tool_use_id == null) {
+			if (typeof obj.message?.model === "string" && obj.message.model && obj.message.model !== QODER_SYNTHETIC_MODEL) {
+				this.modelSeen = obj.message.model;
+			}
 			if (obj.aborted === true) this.truncated = true;
 			else if (Array.isArray(obj.message?.content)) this.truncated = false;
 		}
@@ -231,6 +255,7 @@ export class ClaudeStreamJsonDriver extends StdioProcess implements SessionDrive
 
 	private handleResult(line: string, obj: any): void {
 		if (!this.isTerminalResult(obj)) return;
+		this.contextWindowSeen = contextWindowFromModelUsage(obj, this.modelSeen) ?? this.contextWindowSeen;
 		const event = ADAPTERS.claude.parseEvent(line);
 		const failed = event?.kind === "error";
 		if (!this.active) {
@@ -438,6 +463,15 @@ export class QoderStreamJsonDriver extends StdioProcess implements SessionDriver
 	private bootFailure: string | undefined;
 	private truncated = false;
 	private initVersion: string | undefined;
+	private modelSeen: string | undefined;
+	private contextWindowSeen: number | undefined;
+
+	get currentModel(): string | undefined {
+		return this.modelSeen;
+	}
+	get contextWindow(): number | undefined {
+		return this.contextWindowSeen;
+	}
 	private initializeVersion: string | undefined;
 	private mode: Mode = "yolo";
 	private initResolve: (() => void) | undefined;
@@ -592,10 +626,14 @@ export class QoderStreamJsonDriver extends StdioProcess implements SessionDriver
 
 		if (obj.type === "system" && obj.subtype === "init") {
 			if (typeof obj.qodercli_version === "string") this.initVersion = obj.qodercli_version;
+			if (typeof obj.model === "string" && obj.model && obj.model !== QODER_SYNTHETIC_MODEL) this.modelSeen = obj.model;
 			this.initResolve?.();
 			return;
 		}
 		if (obj.type === "assistant" && obj.parent_tool_use_id == null) {
+			if (typeof obj.message?.model === "string" && obj.message.model && obj.message.model !== QODER_SYNTHETIC_MODEL) {
+				this.modelSeen = obj.message.model;
+			}
 			if (obj.aborted === true) this.truncated = true;
 			else if (Array.isArray(obj.message?.content)) this.truncated = false;
 			if (obj.isApiErrorMessage === true || obj.message?.model === QODER_SYNTHETIC_MODEL) {
@@ -640,6 +678,7 @@ export class QoderStreamJsonDriver extends StdioProcess implements SessionDriver
 
 	private handleResult(line: string, obj: any): void {
 		if (!this.isTerminalResult(obj)) return;
+		this.contextWindowSeen = contextWindowFromModelUsage(obj, this.modelSeen) ?? this.contextWindowSeen;
 		const event = ADAPTERS.qoder.parseEvent(line);
 		const failed = event?.kind === "error";
 		if (!this.active) {

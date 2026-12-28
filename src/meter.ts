@@ -67,6 +67,8 @@ export interface Meter {
 	recordDispatch(taskId: string): void;
 	/** Count a refused dispatch under its reason label. */
 	recordRefused(reason: string): void;
+	/** Deep copy of one task's totals, or undefined when nothing was recorded for it. */
+	totalsFor(taskId: string): UsageTotals | undefined;
 }
 
 function emptyTotals(): UsageTotals {
@@ -119,6 +121,10 @@ export function createMeter(): Meter {
 		},
 		recordRefused(reason) {
 			refused.set(reason, (refused.get(reason) ?? 0) + 1);
+		},
+		totalsFor(taskId) {
+			const bucket = tasks.get(taskId);
+			return bucket ? copyTotals(bucket) : undefined;
 		},
 	};
 }

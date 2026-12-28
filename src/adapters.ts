@@ -150,10 +150,14 @@ export interface AgentEvent {
 	/** CLI self-reported token accounting carried by the same record as this event
 	 *  (claude-family result records today). Absent when the record has none. */
 	usage?: CliUsage;
-	/** Cost in USD as reported by the target CLI; not billing. Only the
-	 *  claude-family result record self-reports one today, and a reported
-	 *  placeholder 0 is not attached (it adds nothing to a total). */
+	/** Cost in USD as reported by the target CLI; not billing. Only records that
+	 *  self-report one carry it, and a placeholder 0 is not attached (it adds
+	 *  nothing to a total). */
 	costUsd?: number;
+	/** Model identifier reported by the CLI itself (provider/id when both are reported). */
+	model?: string;
+	/** Context-window occupancy in tokens, computed from CLI-reported usage fields. */
+	contextTokens?: number;
 }
 
 export interface BuildArgsInput {
@@ -1177,7 +1181,30 @@ const piAdapter: Adapter = {
 			return null;
 		}
 
+		if (obj.type === "compaction_start") {
+			const reason = typeof obj.reason === "string" ? obj.reason : "auto";
+			return { kind: "tool", text: `compaction started (${reason})` };
+		}
+		if (obj.type === "compaction_end") {
+			const reason = typeof obj.reason === "string" ? ` (${obj.reason})` : "";
+			if (obj.aborted === true) return { kind: "warning", text: `compaction aborted${reason}` };
+			if (typeof obj.errorMessage === "string" && obj.errorMessage) {
+				return { kind: "warning", text: `compaction failed${reason}: ${obj.errorMessage}`.slice(0, 300) };
+			}
+			return { kind: "tool", text: `compaction finished${reason}` };
+		}
 		if (obj.type === "message_end" && obj.message?.role === "assistant") {
+			// pi's JSON mode can exit 0 on a failed assistant response; without this
+			// error event both one-shot and RPC paths would report a dead run as done.
+			if (obj.message.stopReason === "error") {
+				const detail =
+					typeof obj.message.errorMessage === "string" && obj.message.errorMessage
+						? obj.message.errorMessage
+						: "assistant response stopped with error";
+				return { kind: "error", text: detail.slice(0, 500) };
+			}
+			// Deliberate cancels are classified by the transport (stopTask / abort).
+			if (obj.message.stopReason === "aborted") return null;
 			const content = obj.message.content;
 			if (!Array.isArray(content)) return null;
 			const text = content
@@ -1198,10 +1225,29 @@ const piAdapter: Adapter = {
 			const u = obj.message?.usage;
 			if (!u) return null;
 			const where = obj.message?.provider && obj.message?.model ? ` (${obj.message.provider}/${obj.message.model})` : "";
-			return {
+			const event: AgentEvent = {
 				kind: "usage",
 				text: `in=${u.input ?? 0} out=${u.output ?? 0} cached=${u.cacheRead ?? 0}${where}`,
 			};
+			const usage: CliUsage = {};
+			if (typeof u.input === "number") usage.in = u.input;
+			if (typeof u.output === "number") usage.out = u.output;
+			if (typeof u.cacheRead === "number") usage.cached = u.cacheRead;
+			if (Object.keys(usage).length > 0) event.usage = usage;
+			if (typeof u.cost?.total === "number" && u.cost.total > 0) event.costUsd = u.cost.total;
+			if (typeof obj.message?.provider === "string" && obj.message.provider && typeof obj.message?.model === "string" && obj.message.model) {
+				event.model = `${obj.message.provider}/${obj.message.model}`;
+			} else if (typeof obj.message?.model === "string" && obj.message.model) {
+				event.model = obj.message.model;
+			}
+			if (obj.message?.stopReason !== "error" && obj.message?.stopReason !== "aborted") {
+				const total =
+					typeof u.totalTokens === "number" && u.totalTokens > 0
+						? u.totalTokens
+						: (u.input ?? 0) + (u.output ?? 0) + (u.cacheRead ?? 0) + (u.cacheWrite ?? 0);
+				if (total > 0) event.contextTokens = total;
+			}
+			return event;
 		}
 		if (obj.type === "auto_retry_start") {
 			return { kind: "warning", text: `retry ${obj.attempt}/${obj.maxAttempts}: ${obj.errorMessage ?? ""}`.trim() };

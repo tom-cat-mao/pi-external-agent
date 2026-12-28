@@ -45,6 +45,19 @@ export class CodexAppServerDriver extends BaseSessionDriver implements SessionDr
 	private currentTurnId: string | undefined;
 	private effort: Effort | undefined;
 	private readonly agentId = "codex";
+	private modelSeen: string | undefined;
+	private contextWindowSeen: number | undefined;
+	private contextTokensSeen: number | undefined;
+
+	get currentModel(): string | undefined {
+		return this.modelSeen;
+	}
+	get contextWindow(): number | undefined {
+		return this.contextWindowSeen;
+	}
+	get contextTokens(): number | undefined {
+		return this.contextTokensSeen;
+	}
 
 	buildArgv(): string[] {
 		return [CODEX_SUBCOMMAND];
@@ -82,6 +95,7 @@ export class CodexAppServerDriver extends BaseSessionDriver implements SessionDr
 		);
 		this.threadId = thread?.thread?.id;
 		if (!this.threadId) throw new Error(`${this.agentId} app-server returned no thread id`);
+		if (typeof thread?.thread?.model === "string" && thread.thread.model) this.modelSeen = thread.thread.model;
 
 		await this.startTurn(input.task);
 	}
@@ -150,6 +164,21 @@ export class CodexAppServerDriver extends BaseSessionDriver implements SessionDr
 				const id = params?.turn?.id;
 				if (id) this.currentTurnId = id;
 				this.markActive();
+				return;
+			}
+			case "thread/started": {
+				const model = params?.thread?.model;
+				if (typeof model === "string" && model) this.modelSeen = model;
+				return;
+			}
+			case "thread/tokenUsage/updated": {
+				// Context occupancy only: this notification repeats per model call with
+				// running figures, so feeding it to the summing meter would double-count.
+				const usage = params?.tokenUsage;
+				const lastTokens = usage?.last?.totalTokens;
+				if (typeof lastTokens === "number" && lastTokens > 0) this.contextTokensSeen = lastTokens;
+				const modelWindow = usage?.modelContextWindow;
+				if (typeof modelWindow === "number" && modelWindow > 0) this.contextWindowSeen = modelWindow;
 				return;
 			}
 			case "turn/completed": {

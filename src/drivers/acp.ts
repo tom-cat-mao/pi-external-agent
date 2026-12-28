@@ -177,6 +177,28 @@ function extractMetaError(meta: unknown): string | undefined {
 	return raw.slice(0, 500);
 }
 
+/** Map a model selector's currentValue to its advertised display label when one exists (never a synthetic provider prefix). */
+function acpModelDisplayLabel(option: AcpConfigOption, currentValue: string): string {
+	const visit = (raw: unknown): string | undefined => {
+		if (!Array.isArray(raw)) return undefined;
+		for (const entry of raw) {
+			if (!entry || typeof entry !== "object") continue;
+			const record = entry as Record<string, unknown>;
+			if (Array.isArray(record.options)) {
+				const nested = visit(record.options);
+				if (nested) return nested;
+				continue;
+			}
+			const value = record.value ?? record.id;
+			if (value === currentValue) {
+				return typeof record.name === "string" && record.name ? record.name : currentValue;
+			}
+		}
+		return undefined;
+	};
+	return visit(option.options ?? option.values) ?? currentValue;
+}
+
 export class AcpDriver extends BaseSessionDriver implements SessionDriver {
 	readonly cwdForwardedToCli = true;
 
@@ -188,6 +210,32 @@ export class AcpDriver extends BaseSessionDriver implements SessionDriver {
 	private autoPermission: "allow" | "reject" = "allow";
 	private readonly toolCalls = new Map<string, { title: string; emitted: boolean }>();
 	private readonly dialect: AcpDialect;
+	private modelSeen: string | undefined;
+	private contextWindowSeen: number | undefined;
+	private contextTokensSeen: number | undefined;
+
+	get currentModel(): string | undefined {
+		return this.modelSeen;
+	}
+	get contextWindow(): number | undefined {
+		return this.contextWindowSeen;
+	}
+	get contextTokens(): number | undefined {
+		return this.contextTokensSeen;
+	}
+
+	private applyConfigOptions(configOptions: unknown): void {
+		if (!Array.isArray(configOptions)) return;
+		const option = (configOptions as AcpConfigOption[]).find(
+			(entry) =>
+				entry &&
+				typeof entry === "object" &&
+				(entry.id === "model" || entry.configId === "model" || entry.category === "model"),
+		);
+		const value = option?.currentValue;
+		if (typeof value !== "string" || !value) return;
+		this.modelSeen = acpModelDisplayLabel(option, value);
+	}
 
 	constructor(dialect: AcpDialect) {
 		super();
@@ -250,6 +298,7 @@ export class AcpDriver extends BaseSessionDriver implements SessionDriver {
 		const created = await this.openSession(input);
 		this.sessionId = created?.sessionId;
 		if (!this.sessionId) throw new Error(`${this.dialect.id} ACP returned no sessionId`);
+		this.applyConfigOptions(created?.configOptions);
 		// Dispatched once per session, from here: steer and follow-up never
 		// re-configure. A re-run on the same session would be a no-op by design —
 		// the mode set lands as "already in … mode", which the tolerance covers,
@@ -291,7 +340,13 @@ export class AcpDriver extends BaseSessionDriver implements SessionDriver {
 	private async configureSession(configure: (ctx: AcpSessionConfig) => Promise<void>, input: SessionStartInput, created: any): Promise<void> {
 		const sessionId = this.sessionId;
 		if (!sessionId) throw new Error(`${this.dialect.id} ACP returned no sessionId`);
-		const call = (method: string, params: unknown) => this.request(method, params, HANDSHAKE_TIMEOUT_MS);
+		const call = async (method: string, params: unknown) => {
+			const result = await this.request(method, params, HANDSHAKE_TIMEOUT_MS);
+			if (method === ACP_METHODS.sessionSetConfigOption && result && typeof result === "object") {
+				this.applyConfigOptions((result as { configOptions?: unknown }).configOptions);
+			}
+			return result;
+		};
 		const setMode = async (modeId: string): Promise<void> => {
 			try {
 				await call(ACP_METHODS.sessionSetMode, { sessionId, modeId });
@@ -487,13 +542,19 @@ export class AcpDriver extends BaseSessionDriver implements SessionDriver {
 				}
 				return;
 			}
+			case "config_option_update": {
+				this.applyConfigOptions(update.configOptions);
+				return;
+			}
 			case "usage_update": {
 				// kimi never advertises this one: its initialize lists only
 				// loadSession, prompt/session/mcp capabilities and auth, and the
 				// figure still arrives (same status as dsh's set_config_option in
 				// its capabilities list) — so it is parsed, not required.
 				if (typeof update.used === "number") {
+					this.contextTokensSeen = update.used;
 					const size = typeof update.size === "number" ? `/${update.size}` : "";
+					if (typeof update.size === "number" && update.size > 0) this.contextWindowSeen = update.size;
 					this.emit({ kind: "usage", text: `ctx=${update.used}${size}` });
 				}
 				return;
