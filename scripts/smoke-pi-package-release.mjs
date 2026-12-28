@@ -545,6 +545,12 @@ async function checkRealPi(piCli, cloneDir, tmpRoot, npmCacheDir) {
 			idx2,
 		);
 		assert.equal(records.slice(idx2).some((r) => r.type === "agent_start"), false, "/external_agent_fleet triggered an LLM agent_start");
+
+		// pi warns (and duplicates modules) when typebox/pi-* peers are in `dependencies` instead of peerDependencies "*".
+		const hostWarnings = [...records.map((r) => JSON.stringify(r)), errTail].filter((text) =>
+			text.includes("Host-provided extension packages"),
+		);
+		assert.deepEqual(hostWarnings, [], `pi emitted host-provided package warning:\n${hostWarnings.join("\n")}`);
 	} finally {
 		await stopRpcChild(child, exitPromise);
 	}

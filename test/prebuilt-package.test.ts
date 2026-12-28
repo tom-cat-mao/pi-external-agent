@@ -322,3 +322,18 @@ test("smoke script runs end-to-end against a staged temp package", async () => {
 	assert.match(stdout, /Smoke OK: prebuilt pi-external-agent v0\.12\.0/);
 	assert.match(stdout, /real-pi-install-list-rpc/);
 });
+
+test("root package.json also keeps host-provided packages (incl. typebox) out of dependencies", () => {
+	const rootPkg = JSON.parse(readFileSync(path.join(repoRoot, "package.json"), "utf8"));
+	const hostPeers = [
+		"@earendil-works/pi-coding-agent",
+		"@earendil-works/pi-ai",
+		"@earendil-works/pi-tui",
+		"@earendil-works/pi-agent-core",
+		"typebox",
+	];
+	for (const p of hostPeers) {
+		assert.equal(rootPkg.dependencies?.[p], undefined, `dependencies must not contain host peer ${p}`);
+	}
+	assert.equal(rootPkg.peerDependencies.typebox, "*");
+});
