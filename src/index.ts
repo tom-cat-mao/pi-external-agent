@@ -28,7 +28,8 @@
 
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { finalizeHooks, formatMeterSnapshot, meter, scanWatchdogs, sessionShutdown, sessionStarted, stallTestApi } from "./hub/registry.ts";
+import { createFleetUi } from "./fleet-ui.ts";
+import { closeIdleSession, finalizeHooks, formatMeterSnapshot, meter, scanWatchdogs, sessionShutdown, sessionStarted, stallTestApi } from "./hub/registry.ts";
 import { stallClock } from "./hub/shared.ts";
 import { registerHubTools } from "./hub/tools.ts";
 
@@ -57,10 +58,35 @@ export default function (pi: ExtensionAPI) {
 		},
 	});
 
+	// Human-only fleet UI (widget, footer status, overlay). None of this enters
+	// the LLM prompt surface; model-readable fleet counts ride external_agent_status.
+	const fleetUi = createFleetUi({
+		closeIdleSession: (task) => closeIdleSession(task),
+		getTotalsFor: (taskId) => meter.totalsFor(taskId),
+	});
+
+	pi.registerCommand?.("external_agent_fleet", {
+		description: "Live fleet view: active/inactive/ended sessions, models, briefs. Pass 'widget' to cycle widget mode.",
+		handler: async (args, ctx) => {
+			if (typeof args === "string" && args.trim().toLowerCase() === "widget") {
+				const mode = fleetUi.cycleWidgetMode(ctx);
+				ctx.ui?.notify?.(`External agent widget mode: ${mode}`, "info");
+				return;
+			}
+			await fleetUi.openCommand(ctx);
+		},
+	});
+
 	// The event's reason separates a genuinely new session (park the lazy four)
 	// from a reload, whose host reinstates every extension tool.
-	pi.on("session_start", (event) => sessionStarted(pi, event));
-	pi.on("session_shutdown", (event) => sessionShutdown(event));
+	pi.on("session_start", (event, ctx) => {
+		sessionStarted(pi, event);
+		fleetUi.onSessionStart(ctx);
+	});
+	pi.on("session_shutdown", (event) => {
+		fleetUi.onSessionShutdown(event);
+		sessionShutdown(event);
+	});
 }
 
 /**

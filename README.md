@@ -2,7 +2,7 @@
 
 English | [中文](README.zh-CN.md)
 
-A [pi](https://github.com/earendil-works/pi) extension that lets pi dispatch coding tasks to other agent CLIs installed on the same machine, then continue the same session or steer it while it runs.
+A [pi](https://github.com/earendil-works/pi) extension that lets pi dispatch coding tasks to other agent CLIs installed on the same machine, then continue the same session or steer it while it runs. TUI fleet view: auto widget above the editor (`dispatched` / `active` / `inactive` idle reusable sessions / `ended` with per-task brief and model), compact footer line, and `/external_agent_fleet` overlay (arrow keys select, `x` closes an idle session, `w` cycles widget mode, `Esc` closes); `external_agent_status` gives the model the same summary.
 
 ## Install
 
@@ -59,7 +59,7 @@ All off by default; enable per call — `template` (output contract), `verify` (
 ## Documentation
 
 - [AGENTS.md](AGENTS.md) — repository layout, commands, invariants, documentation rules
-- [docs/architecture.md](docs/architecture.md) — dispatch flow, receipts, transports · [docs/adapters.md](docs/adapters.md) — per-CLI capability matrix · [docs/capabilities.md](docs/capabilities.md) — archive, verify, templates, relay, isolate, board, meter · [docs/prompt-surface.md](docs/prompt-surface.md) — tool-text layers and activation · [docs/qoder.md](docs/qoder.md) — Qoder stream-json contract · [docs/dsh.md](docs/dsh.md) — dsh shared home, permission overlay, ACP model/effort · [docs/kimi.md](docs/kimi.md) — kimi's ACP session, tiers, effort · [.agents/notes/](.agents/notes/) — decision records
+- [docs/architecture.md](docs/architecture.md) — dispatch flow, receipts, transports · [docs/adapters.md](docs/adapters.md) — per-CLI capability matrix · [docs/capabilities.md](docs/capabilities.md) — archive, verify, templates, relay, isolate, board, meter · [docs/prompt-surface.md](docs/prompt-surface.md) — tool-text layers and activation · [docs/qoder.md](docs/qoder.md) — Qoder stream-json contract · [docs/dsh.md](docs/dsh.md) — dsh shared home, permission overlay, ACP model/effort · [docs/kimi.md](docs/kimi.md) — kimi's ACP session, tiers, effort · [docs/fleet.md](docs/fleet.md) — fleet observability, model/context provenance · [.agents/notes/](.agents/notes/) — decision records
 
 ## Community
 

@@ -24,6 +24,8 @@ A host without `getActiveTools`/`setActiveTools` parks nothing and activates not
 
 Growth is a decision: a budget rises only with a note explaining what the extra chars buy, never by drift. The two layers are budgeted apart because they are paid apart — fixed text by every request, lazy text by sessions that dispatch.
 
+Fleet observability adds zero prompt chars: `/external_agent_fleet` and the TUI widget/footer are human UI, and the LLM summary rides existing `external_agent_status` calls with unchanged tool text ([fleet.md](fleet.md)).
+
 ## See also
 
 - [architecture.md](architecture.md) — dispatch flow, receipts, transports.

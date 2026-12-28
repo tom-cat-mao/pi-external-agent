@@ -13,8 +13,6 @@ import { keepAwakeWhileRunning } from "../keep-awake.ts";
 const MAX_STDERR_CHARS = 8_000;
 export const HANDSHAKE_TIMEOUT_MS = 30_000;
 export const COMMAND_TIMEOUT_MS = 20_000;
-/** Grace period after agent_end before settling, for pi builds without agent_settled. */
-export const PI_SETTLE_GRACE_MS = 1_000;
 export const MAX_THOUGHT_CHARS = 1_500;
 
 export type SteerResult = { accepted: true; note?: string } | { accepted: false; reason: string };
@@ -40,6 +38,14 @@ export interface SessionDriver {
 	readonly stderr: string;
 	/** True while the session process is up and able to take a follow-up. */
 	readonly alive: boolean;
+	/** Model confirmed by the CLI/session itself (never a guess), when the transport exposes it. */
+	readonly currentModel?: string;
+	/** Context window size in tokens reported by the CLI/session, when exposed. */
+	readonly contextWindow?: number;
+	/** Most recent context occupancy in tokens reported by the CLI/session, when exposed. */
+	readonly contextTokens?: number;
+	/** True while the CLI reports an active compaction phase, when the transport exposes it. */
+	readonly isCompacting?: boolean;
 	/** The spawn argv for this session, without the binary. */
 	buildArgv(input: SessionStartInput): string[];
 	/** spawn + handshake + open session + start the first turn. Throws on failure. */

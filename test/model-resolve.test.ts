@@ -77,6 +77,10 @@ rl.on("line", (line) => {
   if (!line.trim()) return;
   let frame;
   try { frame = JSON.parse(line); } catch { return; }
+  if (frame.type === "get_state") {
+    process.stdout.write(JSON.stringify({ type: "response", command: "get_state", success: true, id: frame.id, data: { model: { provider: "mock", id: "mock-model", contextWindow: 262144 }, isStreaming: false } }) + "\\n");
+    return;
+  }
   if (frame.type === "prompt") {
     process.stdout.write(JSON.stringify({ type: "response", command: "prompt", success: true, id: frame.id }) + "\\n");
     process.stdout.write(JSON.stringify({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "ok" }] } }) + "\\n");

@@ -16,6 +16,7 @@ import { Type } from "typebox";
 import { readChunk } from "../artifacts.ts";
 import { formatModelResolveError, resolveModel, type ModelChoice } from "../model-resolve.ts";
 import { applyTemplate, loadTemplate } from "../templates.ts";
+import { buildFleetSnapshot, formatFleetStatusHeader, modelDisplayOf, sessionBucketOf } from "../fleet.ts";
 import {
 	ADAPTERS,
 	AGENT_IDS,
@@ -61,7 +62,6 @@ import {
 import type { SteerResult } from "../drivers/index.ts";
 import {
 	WORKTREE_DIR,
-	beginFollowUpTurn,
 	claimStallNotice,
 	createTaskWorktree,
 	finalizeHooks,
@@ -73,6 +73,7 @@ import {
 	pushEvent,
 	requireCapableTask,
 	FOLLOWUP_AGENTS,
+	runFollowUpTurn,
 	stallKind,
 	stallNoticeDue,
 	stallPhrase,
@@ -379,6 +380,7 @@ export function registerHubTools(pi: ExtensionAPI): void {
 				taskId: preallocatedId,
 				worktree,
 				requestedModel,
+				brief: params.task,
 				verifyCommand: typeof params.verify?.command === "string" ? params.verify.command : undefined,
 				verifyTimeoutSeconds:
 					typeof params.verify?.timeoutSeconds === "number" && Number.isFinite(params.verify.timeoutSeconds)
@@ -554,12 +556,15 @@ export function registerHubTools(pi: ExtensionAPI): void {
 				};
 			}
 
+			const fleet = buildFleetSnapshot(tasks.values(), (id) => meter.totalsFor(id));
 			const lines = [...tasks.values()].flatMap((t) => {
-				const line = `${summarize(t)} — ${t.agent}: ${t.task.slice(0, 80)}`;
+				const model = modelDisplayOf(t);
+				const modelPart = `model ${escapeTerminalControls(model.label)}${model.source === "requested" ? " (requested)" : ""}`;
+				const line = `${summarize(t)} — ${t.agent} [${sessionBucketOf(t)} · ${modelPart}]: ${taskPromptPreview(t.brief ?? t.task, 80)}`;
 				return t.worktree ? [line, `  worktree: ${t.worktree.path} (branch ${t.worktree.branch})`] : [line];
 			});
 			return {
-				content: [{ type: "text", text: lines.join("\n") + (await inventorySuffix()) }],
+				content: [{ type: "text", text: `${formatFleetStatusHeader(fleet)}\n${lines.join("\n")}${await inventorySuffix()}` }],
 				details: {
 					kind: "external-agent-status-list",
 					tasks: [...tasks.values()].map(taskSnapshot),
@@ -1021,7 +1026,7 @@ export function registerHubTools(pi: ExtensionAPI): void {
 					DEFAULT_WATCHDOG_MS,
 					dispatchModel,
 					effort,
-					{ ...extras, taskId: preallocatedId, worktree: slotWorktree, requestedModel },
+					{ ...extras, taskId: preallocatedId, worktree: slotWorktree, requestedModel, brief: slotTask },
 				);
 				if (boardFile) task.boardFile = boardFile;
 				slots.push({ index, agent, task, mode, cwd });
@@ -1240,7 +1245,7 @@ export function registerHubTools(pi: ExtensionAPI): void {
 			}
 
 			try {
-				await task.driver!.followUp(params.message);
+				await runFollowUpTurn(task, params.message);
 			} catch (err) {
 				return {
 					content: [
@@ -1253,8 +1258,18 @@ export function registerHubTools(pi: ExtensionAPI): void {
 				};
 			}
 
-			beginFollowUpTurn(task);
 			pushEvent(task, { kind: "tool", text: `follow-up: ${params.message}`.slice(0, 200) });
+			if ((task.state as string) !== "running") {
+				return {
+					content: [
+						{
+							type: "text",
+							text: `${task.id} (${task.agent}) follow-up turn already settled (${task.state}) in the same session.`,
+						},
+					],
+					details: { continued: true, taskId: task.id, state: task.state },
+				};
+			}
 
 			return {
 				content: [

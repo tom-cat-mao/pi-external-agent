@@ -10,7 +10,7 @@ Where each piece lives and how a dispatch flows.
 4. **Spawn and task registry** — the hub spawns the CLI and records it under a taskId: state, cwd, mode, transport, event log, session handle, watchdog counters.
 5. **Monitoring** — stdout lines normalize via the adapter's `parseEvent` into message/reasoning/tool/usage/warning/error events, feeding status, notifications, and the final answer.
 6. **Watchdog** — a shared scanner flags stalls to the model, at most three per streak: quiet (no event for the task's effective threshold, its cadence clamped to `watchdogMs`) or struggling (warnings/errors arrive while no progress event has for 5m). `external_agent_wait` skips tasks it watches, so the waiter claims the stall first.
-7. **Settle** — on process exit (one-shot) or turn end (persistent), the task settles, its notice fires, and the answer lands in status or the receipt; an aborted wait releases it for `session_start` to re-deliver. `isolate` runs the worker in a fresh worktree the owner merges or removes. Finalize runs four fail-open steps: archive long answers, run the verify command via `pi.exec`, collect the worktree's diff-stat, append a board row if compare asked. Usage/cost lands in the meter (`/external_agent_stats`); [capabilities.md](capabilities.md) holds the wait deadlines, stall handling and store/verify detail.
+7. **Settle** — on process exit (one-shot) or turn end (persistent) the task settles, notifies, and lands in status or receipt; an aborted wait releases it for `session_start` re-delivery. Finalize runs four fail-open steps: archive long answers, run `verify` via `pi.exec`, collect worktree diff-stat, append compare board rows. Usage/cost lands in the meter (`/external_agent_stats`); [capabilities.md](capabilities.md) holds wait deadlines, stall handling and store/verify detail.
 
 ## Prompt surface
 
@@ -38,6 +38,10 @@ Every dispatch returns a receipt: the exact argv, the effective policy, the tran
 | `external_agent_follow_up` | Continue a settled persistent session; `purpose` labels a relay |
 
 Handlers live in `src/hub/tools.ts`, act on `src/hub/registry.ts`, and read differences from `ADAPTERS`.
+
+## Fleet observability
+
+`src/fleet.ts` builds one pure snapshot (session buckets, model provenance, briefs, context occupancy) shared by the TUI widget, footer, `/external_agent_fleet` overlay (`src/fleet-ui.ts`) and `external_agent_status`. Details: [fleet.md](fleet.md).
 
 ## See also
 

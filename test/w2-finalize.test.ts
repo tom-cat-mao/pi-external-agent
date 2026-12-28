@@ -272,14 +272,24 @@ test("w2: /external_agent_stats dumps meter counters", async () => {
 	const dir = makeFixtureDir({ claude: CLAUDE_SESSION_MOCK });
 	const restore = withEnv({ PATH: `${dir}${path.delimiter}${process.env.PATH ?? ""}` });
 	try {
-		await call("external_agent_start", { agent: "claude", task: "meter me", mode: "readonly", cwd: dir, notify: "off" });
+		const started = await call("external_agent_start", {
+			agent: "claude",
+			task: "meter me",
+			mode: "readonly",
+			cwd: dir,
+			notify: "off",
+		});
+		const taskId = started.details.task.taskId;
+		// Wait for THIS task's own result usage/cost rather than relying on any prior task residue.
+		await call("external_agent_wait", { taskIds: [taskId], mode: "all", timeout: 15 });
 		const command = commands.get("external_agent_stats");
 		assert.ok(command, "external_agent_stats command registered");
 		let shown = "";
 		await command.handler("", { ui: { notify: (text: string) => (shown = text) } });
-		assert.match(shown, /dispatches: [1-9]/);
+		assert.match(shown, /dispatches: 1 /);
 		assert.match(shown, /not billing/);
-		assert.match(shown, /cost \$\d+\.\d{4}/);
+		assert.match(shown, /tokens in\/out\/cached: 12\/5\/0/);
+		assert.match(shown, /cost \$0\.0100/);
 	} finally {
 		restore();
 	}

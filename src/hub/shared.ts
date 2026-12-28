@@ -22,6 +22,13 @@ import {
 } from "../adapters.ts";
 import type { StoredAnswer } from "../artifacts.ts";
 import type { SessionDriver } from "../drivers/index.ts";
+import type { Meter } from "../meter.ts";
+
+/** Visibility mode for the live fleet widget above the editor. */
+export type FleetWidgetMode = "auto" | "always" | "off";
+export function isFleetWidgetMode(value: unknown): value is FleetWidgetMode {
+	return value === "auto" || value === "always" || value === "off";
+}
 
 export type TaskState = "running" | "done" | "failed" | "stopped";
 export type NotifyMode = "steer" | "followUp" | "nextTurn" | "off";
@@ -161,6 +168,14 @@ export interface Task {
 	activatedNow?: boolean;
 	/** Idle reap: kills a persistent session that got no follow-up in time. */
 	idleReapTimer?: ReturnType<typeof setTimeout>;
+	/** False for adapter-refusal rows that never dispatched; undefined (legacy/test rows) counts as dispatched. */
+	dispatched?: boolean;
+	/** Clean one-line brief source: caller's prompt before template wrapping (defaults to `task`). */
+	brief?: string;
+	/** Model identifier reported by the CLI's own event stream (provider/id when the CLI reports both). */
+	observedModel?: string;
+	/** Most recent CLI-reported context-window occupancy in tokens, when the transport reports one. */
+	contextTokens?: number;
 }
 
 /** Post-settle acceptance run: mechanical facts only, never a verdict. */
@@ -188,6 +203,8 @@ export interface DispatchExtras {
 	worktree?: TaskWorktree;
 	/** Caller's original model string when fuzzy resolution rewrote it for dispatch. */
 	requestedModel?: string;
+	/** Caller's raw prompt before template wrapping, used for the fleet task brief. */
+	brief?: string;
 }
 
 export interface TaskSnapshot {
@@ -332,6 +349,12 @@ export interface SharedTaskRegistry {
 	pendingNotificationIds: Set<string>;
 	/** Lazy tool activation; absent until the first session_start. */
 	toolActivation?: ToolActivationState;
+	/** Session usage meter; lives here so /reload keeps it and /new resets it cleanly. */
+	meter?: Meter;
+	/** Live fleet widget visibility mode; defaults to "auto" and survives /reload. */
+	fleetWidgetMode?: FleetWidgetMode;
+	/** Per-session fleet change callback, rebound on session_start and dropped on session_shutdown. */
+	notifyFleet?: () => void;
 }
 export const MAX_EVENTS = 400; // ring cap; oldest dropped
 /** Answers longer than this are archived at settle and replaced by a handle + summary/excerpt. */
