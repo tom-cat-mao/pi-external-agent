@@ -7,7 +7,7 @@ description: "Capability reference for the external_agent_* delegation tools: ag
 
 Reference for the `external_agent_*` delegation tools: which agent to pick and how
 each knob behaves. Live state — task ids, answers, receipts — is not here; read it
-with `external_agent_status`.
+with `external_agent_status`. Humans can watch live fleet status, models and briefs via the auto widget above the editor, the footer line and `/external_agent_fleet` (human UI, not a model tool); the model's fleet summary is in `external_agent_status`.
 
 ## Agent matrix
 

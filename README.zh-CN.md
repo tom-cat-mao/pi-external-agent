@@ -2,7 +2,7 @@
 
 [English](README.md) | 中文
 
-[pi](https://github.com/earendil-works/pi) 扩展：把编码任务派发给本机安装的其他 agent CLI，任务结束后可在同一会话续问，运行中也可引导（仅部分 agent）。
+[pi](https://github.com/earendil-works/pi) 扩展：把编码任务派发给本机安装的其他 agent CLI，任务结束后可在同一会话续问，运行中也可引导（仅部分 agent）。TUI 实时舰队视图：编辑器上方 auto 挂件显示 `dispatched` / `active` / `inactive`（空闲可续问会话）/ `ended` 及各任务简报与模型，另有单行 footer 状态和 `/external_agent_fleet` 交互浮层（方向键选择、`x` 关闭空闲会话、`w` 切换挂件模式、`Esc` 关闭）；模型侧由 `external_agent_status` 返回同样的汇总。
 
 ## 安装
 
@@ -59,7 +59,7 @@ pi install git:github.com/tom-cat-mao/pi-external-agent
 ## 文档
 
 - [AGENTS.md](AGENTS.md) — 目录结构、命令、不变式、文档规则
-- [docs/architecture.md](docs/architecture.md) — 派发流程、回执、传输层 · [docs/adapters.md](docs/adapters.md) — 各 CLI 能力矩阵 · [docs/capabilities.md](docs/capabilities.md) — 归档、验收、模板、relay、隔离、证据板、计量 · [docs/prompt-surface.md](docs/prompt-surface.md) — 三层工具文本与激活 · [docs/qoder.md](docs/qoder.md) — Qoder stream-json 契约 · [docs/dsh.md](docs/dsh.md) — dsh 共享 home、permission overlay 与 ACP model/effort · [docs/kimi.md](docs/kimi.md) — kimi 的 ACP 会话、档位与 effort · [.agents/notes/](.agents/notes/) — 决策记录
+- [docs/architecture.md](docs/architecture.md) — 派发流程、回执、传输层 · [docs/adapters.md](docs/adapters.md) — 各 CLI 能力矩阵 · [docs/capabilities.md](docs/capabilities.md) — 归档、验收、模板、relay、隔离、证据板、计量 · [docs/prompt-surface.md](docs/prompt-surface.md) — 三层工具文本与激活 · [docs/qoder.md](docs/qoder.md) — Qoder stream-json 契约 · [docs/dsh.md](docs/dsh.md) — dsh 共享 home、permission overlay 与 ACP model/effort · [docs/kimi.md](docs/kimi.md) — kimi 的 ACP 会话、档位与 effort · [docs/fleet.md](docs/fleet.md) — 舰队观测、模型与上下文来源 · [.agents/notes/](.agents/notes/) — 决策记录
 
 ## 社区
 
