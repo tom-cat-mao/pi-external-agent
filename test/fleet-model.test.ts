@@ -366,3 +366,11 @@ test("fleet status header, report, and footer status formatting", () => {
 	assert.ok(footer!.length > 0);
 	assert.ok(footer!.startsWith("agents "));
 });
+
+test("formatContextCompact fits table columns and formatContextLabel keeps full detail form", async () => {
+	const { formatContextCompact, formatContextLabel } = await import("../src/fleet.ts");
+	assert.equal(formatContextCompact(4200, 1048576), "4.2k/1.0M");
+	assert.equal(formatContextCompact(30051, 360000), "30k/360k");
+	assert.equal(formatContextCompact(4200, undefined), "ctx 4.2k");
+	assert.equal(formatContextLabel(4200, 1048576), "ctx 4.2k/1.0M (0%)");
+});

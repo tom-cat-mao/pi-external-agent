@@ -225,6 +225,14 @@ export function formatContextLabel(contextTokens: number | undefined, contextWin
 	return undefined;
 }
 
+/** Compact context label for table columns (e.g. `4.2k/1.0M`), without percentage. */
+export function formatContextCompact(contextTokens: number | undefined, contextWindow: number | undefined): string | undefined {
+	if (typeof contextTokens === "number" && contextTokens >= 0 && typeof contextWindow === "number" && contextWindow > 0) {
+		return `${formatTokensCompact(contextTokens)}/${formatTokensCompact(contextWindow)}`;
+	}
+	return formatContextLabel(contextTokens, contextWindow);
+}
+
 /** The shared one-line count summary. `withLegend` spells out what `inactive` means. */
 export function formatFleetCountsLine(snapshot: FleetSnapshot, withLegend = false): string {
 	const { counts } = snapshot;

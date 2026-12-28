@@ -4,6 +4,7 @@ import {
 	type FleetRow,
 	type FleetSnapshot,
 	buildFleetSnapshot,
+	formatContextCompact,
 	formatContextLabel,
 	formatFleetCountsLine,
 	formatFleetFooterStatus,
@@ -108,7 +109,7 @@ export function renderFleetWidgetLines(
 			{ text: row.statusLabel, cols: 8, color: statusColor(row) },
 		];
 		if (w >= 26) fixed.push({ text: row.id, cols: 10, color: "text" });
-		if (w >= 72) fixed.push({ text: row.modelLabel, cols: 20, color: "muted" });
+		if (w >= 72) fixed.push({ text: row.modelLabel, cols: w >= 76 ? 24 : 20, color: "muted" });
 		const briefCols = w - fixed.reduce((sum, seg) => sum + seg.cols, 0) - fixed.length;
 		if (briefCols < 1) {
 			lines.push(theme.fg("text", truncateDisplay(`${row.statusLabel} ${row.brief}`, w)));
@@ -197,8 +198,8 @@ export function createFleetOverlayComponent(opts: FleetOverlayOptions): Componen
 		];
 		if (width >= 36) fixed.push({ text: "", label: "task", cols: width >= 100 ? 14 : 10 });
 		if (width >= 64) fixed.push({ text: "", label: "agent", cols: 8 });
-		if (width >= 88) fixed.push({ text: "", label: "model", cols: 16 });
-		if (width >= 104) fixed.push({ text: "", label: "ctx", cols: 12 });
+		if (width >= 84) fixed.push({ text: "", label: "model", cols: width >= 96 ? 24 : 18 });
+		if (width >= 108) fixed.push({ text: "", label: "ctx", cols: 11 });
 		return fixed;
 	};
 
@@ -289,6 +290,8 @@ export function createFleetOverlayComponent(opts: FleetOverlayOptions): Componen
 				);
 				if (selectedRow.lastError) {
 					detailLines.push(theme.fg("error", truncateDisplay(`error: ${escapeTerminalControls(selectedRow.lastError)}`, width)));
+				} else if (selectedRow.lastActivity) {
+					detailLines.push(theme.fg("dim", truncateDisplay(`last: ${escapeTerminalControls(selectedRow.lastActivity)}`, width)));
 				}
 			}
 
@@ -336,7 +339,7 @@ export function createFleetOverlayComponent(opts: FleetOverlayOptions): Componen
 						else if (c.label === "task") text = row.id;
 						else if (c.label === "agent") text = row.agent;
 						else if (c.label === "model") text = row.modelLabel;
-						else if (c.label === "ctx") text = formatContextLabel(row.contextTokens, row.contextWindow) ?? "";
+						else if (c.label === "ctx") text = formatContextCompact(row.contextTokens, row.contextWindow) ?? "";
 						const color: ThemeColorName | undefined =
 							colIdx === 0 ? (isSel ? "accent" : undefined) : c.label === "status" ? statusColor(row) : c.label === "task" ? "text" : "muted";
 						return { text, cols: c.cols, color };
