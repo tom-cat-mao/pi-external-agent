@@ -50,7 +50,7 @@ All off by default; enable per call — `template` (output contract), `verify` (
 |---|---|---|---|
 | `codex` | OpenAI | yolo | ✅ via `app-server` |
 | `pi` | pi itself (child process) | yolo | ✅ via `--mode rpc` |
-| `codebuddy` | Tencent | yolo | ✅ via ACP step-boundary injection |
+| `codebuddy` | Tencent | yolo | ✅ ACP `session/steer` (step boundary) |
 | `qoder` | Alibaba | yolo | follow-up ✅; steer ✅ when the announced CLI meets the 1.1.49 baseline |
 | `kimi` | Moonshot | yolo (readonly–yolo over its ACP session; the print spelling is yolo-only; readonly does not confine delegated subagent writes) | follow-up ✅; steer ✅ when `_meta.steering.supported` |
 | `claude` | Anthropic | yolo (readonly–yolo; effort low–max, no off) | ✅ via stream-json |
