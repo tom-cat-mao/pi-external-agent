@@ -30,7 +30,7 @@
  *   pi        -> --thinking <off|minimal|low|medium|high|xhigh|max>
  *   codebuddy -> --effort <minimal|low|medium|high|xhigh|max>
  *   claude    -> --effort <low|medium|high|xhigh|max>
- *   codex     -> -c model_reasoning_effort="<off|minimal|low|medium|high|xhigh>" (no dedicated flag; "off" -> "none")
+ *   codex     -> --effort <off|minimal|low|medium|high|xhigh|max> (0.180 exec flag, aliases reasoning_effort; "off" -> "none")
  *   kimi      -> none on the one-shot path (refused, see KIMI_ONESHOT_EFFORT_REFUSAL);
  *                inside an ACP session: session/set_config_option thinking <level>, sent
  *                verbatim and validated against the vocabulary session/new advertises
@@ -60,10 +60,22 @@ export type Effort = (typeof EFFORT_LEVELS)[number];
  * session drivers in drivers/ can map with the same vocabulary the
  * one-shot buildDispatch paths use instead of re-deriving it.
  *
- * codex: "off" is spelled "none" (both the -c config override and app-server).
+ * codex: "off" is spelled "none" (both `exec --effort` and app-server `turn/start`).
  */
+export const CODEX_SUPPORTED_EFFORTS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const satisfies readonly Effort[];
+
 export function codexEffortToken(effort: Effort): string {
+	if (!(CODEX_SUPPORTED_EFFORTS as readonly string[]).includes(effort)) {
+		throw new Error(`codex: unsupported reasoning effort ${JSON.stringify(effort)}`);
+	}
 	return effort === "off" ? "none" : effort;
+}
+
+export function codexSandboxMode(mode: Mode): string {
+	if (mode === "readonly") return "read-only";
+	if (mode === "write") return "workspace-write";
+	if (mode === "yolo") return "danger-full-access";
+	throw new Error(`codex: unsupported mode ${JSON.stringify(mode)} (expected readonly, write, or yolo)`);
 }
 
 /**
@@ -337,23 +349,38 @@ function parseCodexLine(line: string): AgentEvent | null {
 			text: `in=${u.input_tokens ?? 0} out=${u.output_tokens ?? 0} cached=${u.cached_input_tokens ?? 0}`,
 		};
 	}
-
+	if (obj.type === "turn.failed") {
+		const message = obj.error?.message ?? obj.message;
+		return message ? { kind: "error", text: String(message) } : { kind: "error", text: "codex turn failed" };
+	}
+	if (obj.type === "error") {
+		return obj.message ? { kind: "error", text: String(obj.message) } : { kind: "error", text: "codex stream error" };
+	}
+	// Emit item content once, on completion; command/file items emit on started so long
+	// running tools are visible. Never parse non-JSON stderr here — exec --json writes
+	// "Reading additional input from stdin..." to stderr.
 	const item = obj.item;
 	if (!item) return null;
+	if (obj.type === "item.started") {
+		if (item.type === "command_execution") return { kind: "tool", text: `$ ${item.command ?? ""}`.trim() };
+		if (item.type === "file_change") {
+			const paths = Array.isArray(item.changes) ? item.changes.map((c: any) => c?.path).filter(Boolean).join(", ") : "";
+			return { kind: "tool", text: `edit ${paths}`.trim() };
+		}
+		return null;
+	}
+	if (obj.type !== "item.completed") return null;
 
 	switch (item.type) {
 		case "agent_message":
 			return item.text ? { kind: "message", text: item.text } : null;
 		case "reasoning":
 			return item.text ? { kind: "reasoning", text: item.text } : null;
-		case "error":
-			// Non-fatal in this family: exit code is the authority on success.
-			return item.message ? { kind: "warning", text: item.message } : null;
-		case "command_execution":
-			return { kind: "tool", text: `$ ${item.command ?? ""}`.trim() };
-		case "file_change":
-		case "patch_apply":
-			return { kind: "tool", text: `edit ${item.path ?? ""}`.trim() };
+		case "error": {
+			if (!item.message) return null;
+			const warning = item.severity === "warning" || /warning/i.test(String(item.message));
+			return { kind: warning ? "warning" : "error", text: String(item.message) };
+		}
 		default:
 			return null;
 	}
@@ -374,19 +401,18 @@ function codexFamily(
 		useFor,
 		defaultMode: "yolo",
 		maxMode: "yolo",
-		// The codex protocol tops out at "xhigh"; "max" is a pi/claude-family level.
-		supportedEfforts: ["off", "minimal", "low", "medium", "high", "xhigh"],
+		// Codex models may advertise "max" in model/list; per-model checks run at session start.
+		supportedEfforts: [...CODEX_SUPPORTED_EFFORTS],
 		session,
 		enforcesReadOnly: true,
 		buildDispatch({ task, cwd, mode, model, effort }) {
 			const argv = ["exec", "--json", "--skip-git-repo-check", "-C", cwd];
 			// All three modes are real sandbox policies in this family, not prompt requests.
-			const sandbox = mode === "readonly" ? "read-only" : mode === "write" ? "workspace-write" : "danger-full-access";
+			const sandbox = codexSandboxMode(mode);
 			argv.push("--sandbox", sandbox);
 			if (model) argv.push("--model", model);
-			// No dedicated flag exists; -c parses the value as TOML, hence the quotes.
-			const token = effort ? codexEffortToken(effort) : undefined;
-			if (token) argv.push("-c", `model_reasoning_effort="${token}"`);
+			const token = effort !== undefined ? codexEffortToken(effort) : undefined;
+			if (token) argv.push("--effort", token);
 			argv.push(task);
 			return {
 				argv,
@@ -400,7 +426,7 @@ function codexFamily(
 				effort: effortReceipt(
 					effort,
 					true,
-					`Passed as -c model_reasoning_effort="${token}" (${effort === "off" ? "off is spelled none in this family" : "config override; no dedicated flag exists"}).`,
+					`Passed as --effort ${token} (${effort === "off" ? "off is spelled none in this family" : "0.180 exec flag, alias reasoning_effort"}).`,
 				),
 			};
 		},
@@ -1155,7 +1181,7 @@ export const ADAPTERS: Record<AgentId, Adapter> = {
 		"codex",
 		"OpenAI",
 		"Primary workhorse for code writing and task execution. Runs unsandboxed (yolo) by default, which real implementation work usually requires.",
-		// `codex app-server` (experimental; verified 0.153.4) takes the same
+		// `codex app-server` (experimental; verified 0.180.0) takes the same
 		// ReasoningEffort vocabulary and also spells "off" as "none".
 		{
 			steer: true,

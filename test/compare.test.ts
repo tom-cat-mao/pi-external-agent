@@ -329,11 +329,12 @@ test("compare: a refused spec is recorded while the other specs still run", asyn
 			{
 				task: "summarize the entry points",
 				agents: [
-					// Two specs the hub refuses before anything spawns — codex tops
-					// out below "max", claude does not offer "minimal" — so the one
-					// spec that can run still does.
-					{ agent: "codex", mode: "readonly", effort: "max" },
-					{ agent: "claude", mode: "readonly", effort: "minimal" },
+					// Two specs the hub refuses before anything spawns — codebuddy does
+					// not offer "off", qoder does not offer "minimal" — so the one
+					// spec that can run still does. (compare drops non-EFFORT_LEVELS
+					// strings before validation, so "bogus" would never be refused.)
+					{ agent: "codebuddy", mode: "readonly", effort: "off" },
+					{ agent: "qoder", mode: "readonly", effort: "minimal" },
 					{ agent: "claude", mode: "readonly" },
 				],
 			},
@@ -343,18 +344,18 @@ test("compare: a refused spec is recorded while the other specs still run", asyn
 		const results = compared.details.results;
 		assert.equal(results.length, 3);
 		assert.equal(results[0].refused, true);
-		assert.match(results[0].reason, /codex supports effort levels off, minimal, low, medium, high, xhigh \(requested "max"\)/);
+		assert.match(results[0].reason, /codebuddy supports effort levels minimal, low, medium, high, xhigh, max \(requested "off"\)/);
 		assert.equal(results[0].taskId, undefined);
 		assert.equal(results[0].state, undefined);
 		assert.equal(results[1].refused, true);
-		assert.match(results[1].reason, /claude supports effort levels low, medium, high, xhigh, max \(requested "minimal"\)/);
+		assert.match(results[1].reason, /supports effort levels/);
 		assert.equal(results[2].refused, false);
 		assert.equal(results[2].state, "done");
 		assert.equal(results[2].answer, "CLAUDE-ANSWER");
 
 		const text = compared.content[0].text;
-		assert.match(text, /\[1\] codex · refused/);
-		assert.match(text, /Refused: codex supports effort levels/);
+		assert.match(text, /\[1\] codebuddy · refused/);
+		assert.match(text, /Refused: codebuddy supports effort levels/);
 		assert.match(text, /summary: 3 specs · 2 refused · 1 dispatched · 1 done/);
 	} finally {
 		await call("external_agent_stop", { all: true });

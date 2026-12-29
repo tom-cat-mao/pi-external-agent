@@ -20,8 +20,6 @@ import { SESSION_DRIVERS } from "../src/drivers/index.ts";
 import type { AgentId, Effort } from "../src/adapters.ts";
 
 function effortPayload(argv: string[]): string | undefined {
-	const cIndex = argv.indexOf("-c");
-	if (cIndex !== -1 && argv[cIndex + 1]?.startsWith("model_reasoning_effort=")) return argv[cIndex + 1];
 	for (const flag of ["--effort", "--thinking", "--reasoning-effort"]) {
 		const index = argv.indexOf(flag);
 		if (index !== -1) return argv[index + 1];
@@ -102,7 +100,7 @@ test("one-shot: omitting effort adds no effort argument and invents no default",
 });
 
 const ONESHOT_FORWARD: Array<{ id: AgentId; level: Effort; payload: string }> = [
-	{ id: "codex", level: "high", payload: `model_reasoning_effort="high"` },
+	{ id: "codex", level: "high", payload: "high" },
 	{ id: "pi", level: "low", payload: "low" },
 	{ id: "codebuddy", level: "xhigh", payload: "xhigh" },
 	{ id: "claude", level: "max", payload: "max" },
@@ -120,7 +118,7 @@ test("one-shot: explicitly supplied effort is forwarded with the adapter's mappi
 
 test("one-shot: off is an explicit override, not the same as omitting effort", () => {
 	const codex = ADAPTERS.codex.buildDispatch({ task: "t", cwd: "/tmp", mode: "yolo", effort: "off" });
-	assert.equal(effortPayload(codex.argv), `model_reasoning_effort="none"`);
+	assert.equal(effortPayload(codex.argv), "none");
 	const pi = ADAPTERS.pi.buildDispatch({ task: "t", cwd: "/tmp", mode: "yolo", effort: "off" });
 	assert.equal(effortPayload(pi.argv), "off");
 });
@@ -161,7 +159,9 @@ process.stdin.on("data", (chunk) => {
     if (msg.method === "initialize") {
       process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: {} }) + "\\n");
     } else if (msg.method === "thread/start") {
-      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { thread: { id: "thread-1" } } }) + "\\n");
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { thread: { id: "thread-1", model: "gpt-mock" } } }) + "\\n");
+    } else if (msg.method === "model/list") {
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { data: [{ id: "gpt-mock", model: "gpt-mock", supportedReasoningEfforts: [{ reasoningEffort: "none" }, { reasoningEffort: "high" }] }], nextCursor: null } }) + "\\n");
     } else if (msg.method === "turn/start") {
       if (process.env.EFFORT_CAPTURE_FILE) fs.appendFileSync(process.env.EFFORT_CAPTURE_FILE, JSON.stringify(msg.params) + "\\n");
       process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { turn: { id: "turn-1" } } }) + "\\n");
