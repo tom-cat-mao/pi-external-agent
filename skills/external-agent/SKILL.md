@@ -21,7 +21,7 @@ one-shot process otherwise.
 | `pi` | pi itself (`pi`) | Workhorse with a fully configurable model (`model` → child `--model`, fuzzy-resolved against host `modelRegistry` with optional `:thinking` suffix; ambiguous/unknown fails closed) | harness: `--tools read,grep,find,ls`; no sandbox, so write ≈ yolo | off–max | yes | yes | — |
 | `kimi` | Moonshot (`kimi`) | Execution workhorse like codex and pi; tiers over its ACP session | plan-mode guard vetoes Write/Edit + driver rejects prompts (delegated subagent writes not confined) | off–max (session only) | yes, capability-gated | yes | — |
 | `codebuddy` | Tencent (`codebuddy`) | Fast repository explorer; a full execution agent too | best effort: default mode + `--settings` deny rules + PreToolUse Bash hook (silent denies) | minimal–max | yes | yes | — |
-| `claude` | Anthropic (`claude`) | Full coding agent; shares pi's gateway, so no model diversity | CLI mode `dontAsk` denies anything not pre-approved | low–max | yes | yes | unverified against a real endpoint; fixture-tested only |
+| `claude` | Anthropic (`claude`) | Full coding agent; shares pi's gateway, so no model diversity | CLI mode `dontAsk` denies what is not pre-approved; write/yolo host prompts auto-allowed | low–max | yes | yes | statically aligned with 2.1.358 / SDK 0.3.358; fixture-tested only, not live-tested |
 | `qoder` | Alibaba Qoder (`qodercli`) | Third independent executor or reviewer | harness: `dont_ask` + built-in tool allowlist; MCP and Agent launches denied | off, low–max (no `minimal`) | yes, version-gated | yes | — |
 | `dsh` | DeepSeek harness (`dsh`) | Workhorse on a DeepSeek-native harness (`model` fuzzy-resolved against ACP advertised options; ambiguous/unknown fails closed) | harness: `DSH_PERMISSION_MODE` through dsh's own sandbox; readonly/write escalations driver-denied | off–max (ACP advertised) | no | yes | — |
 
@@ -83,6 +83,7 @@ Both need the agent's persistent session; all seven agents have one.
   is never used for steering.
 - `dsh` is follow-up only: a concurrent prompt is rejected and no steer method is
   advertised. A steer call is refused, never queued or claimed as delivered.
+- `claude` steer sends `priority: next`, `shouldQuery: false` user frames (folds at next step boundary of active turn or stays queued as context if it misses; never starts a turn and is not confirmed applied). `cancelled`/`discarded` `command_lifecycle` notices and non-empty `still_queued` interrupt receipts surface as warnings. Interrupt requests `cancel_queued: true`; `elicitation` is auto-declined.
 - `qoder` steering requires an announced stable `qodercli_version` >= 1.1.49; a
   missing, malformed, prerelease or older version refuses with the reported version,
   while start, status, follow-up and stop keep working.

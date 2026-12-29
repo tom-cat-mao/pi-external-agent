@@ -10,7 +10,7 @@ All seven share one dispatch path; omitted mode uses the default, out-of-range i
 | `pi` | pi itself (`pi`) | yolo | readonly–yolo | yes: `--tools read,grep,find,ls` | off–max | yes | yes | — |
 | `kimi` | Moonshot (`kimi`) | yolo | readonly–yolo | plan-mode guard vetoes Write/Edit + driver-rejected prompts (delegated subagent writes not confined) | off–max, session-only (one-shot refused) | yes, capability-gated | yes | — |
 | `codebuddy` | Tencent (`codebuddy`) | yolo | readonly–yolo | best-effort: `default` + `--settings` + PreToolUse Bash hook | minimal–max (no off) | yes | yes | — |
-| `claude` | Anthropic (`claude`) | yolo | readonly–yolo | yes: `dontAsk` mode denies what was not pre-approved | low–max | yes | yes | fixture-tested only |
+| `claude` | Anthropic (`claude`) | yolo | readonly–yolo | yes: `dontAsk` mode denies what was not pre-approved | low–max | yes | yes | statically aligned with Claude Code 2.1.358 / SDK 0.3.358; fixture-tested only, not live-tested |
 | `qoder` | Alibaba (`qodercli`) | yolo | readonly–yolo | yes: `dont_ask` + built-in tool allowlist | off, low–max (no minimal) | yes, version-gated | yes | — |
 | `dsh` | DeepSeek harness (`dsh`) | yolo | readonly–yolo | yes: dsh sandbox via `DSH_PERMISSION_MODE` over a permission-preset overlay; readonly/write escalations driver-denied | off–max, ACP advertised | no | yes | — |
 
@@ -33,7 +33,7 @@ Every ACP spawn passes the final `--patch` overlay, replacing dsh's `permission`
 - codex: `--sandbox read-only`/`workspace-write`/`danger-full-access`.
 - pi: readonly pins `--tools` (extension opt-ins refused); write/yolo default `--no-extensions` unless `noExtensions:false` or `-e` via `extensions`.
 - codebuddy: `default` + `--settings` (readonly)/`acceptEdits`/`bypassPermissions`.
-- claude: `dontAsk`/`acceptEdits`/`bypassPermissions` over stream-json; readonly is the CLI's `dontAsk` deny (`permissions.allow` rules and read-only Bash heuristics still apply), preempting the driver's `can_use_tool` backstop.
+- claude: persistent stream-json argv carries `--verbose --permission-prompts host` with `dontAsk`/`acceptEdits`/`bypassPermissions`. Under readonly `dontAsk`, CLI denies unapproved tools and skips `can_use_tool` (allow rules, read-only Bash heuristics and hooks apply), preempting the driver's fail-closed `can_use_tool` backstop. Under write (`acceptEdits`) and yolo (`bypassPermissions`), residual host `can_use_tool` prompts are auto-allowed by driver (broader than `acceptEdits` alone); deny rules and hooks still bind.
 - kimi (session; the `-p` spelling pins no tier): `plan`/`auto`/`yolo` over ACP, readonly fail-closed.
 - qoder: `dont_ask` + built-in allowlist/`accept_edits`/`bypass_permissions`.
 - dsh: `DSH_PERMISSION_MODE=read-only`/`workspace-write`/`danger-full-access` (codex vocabulary); readonly and write fail closed over ACP, yolo allows escalation.
