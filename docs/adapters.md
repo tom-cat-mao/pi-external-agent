@@ -26,7 +26,7 @@ Readonly `dontAsk`, settings and hook denies soft-deny silently; Bash hook allow
 
 ## qoder: steering version gate
 
-Qoder is driven over its documented stream-json channel; steering needs an announced stable `qodercli_version` ≥ 1.1.49 (the SDK baseline). Missing, malformed, prerelease or older versions make `external_agent_steer` refuse with the reported version; every other tool keeps working. Details: [qoder.md](qoder.md).
+Qoder lazy `system/init` follows the first user message and its `permissionMode` must match requested tier or start fails. Steering needs stable `qodercli_version` ≥ 1.2.6; late unstarted steers are cancelled via `cancel_async_message` at settle. Details: [qoder.md](qoder.md).
 
 ## dsh: shared home, permission overlay
 
