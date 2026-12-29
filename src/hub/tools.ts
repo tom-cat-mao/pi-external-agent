@@ -267,6 +267,16 @@ export function registerHubTools(pi: ExtensionAPI): void {
 					description: "Run in a fresh git worktree under .external-agent/worktrees",
 				}),
 			),
+			noExtensions: Type.Optional(
+				Type.Boolean({
+					description: "pi only, write/yolo: false loads pi's configured extensions (default true).",
+				}),
+			),
+			extensions: Type.Optional(
+				Type.Array(Type.String(), {
+					description: "pi only, write/yolo: explicit -e extension paths or builtin:<name> entries.",
+				}),
+			),
 		}),
 
 		async execute(_id, params, _signal, _onUpdate, ctx) {
@@ -313,7 +323,9 @@ export function registerHubTools(pi: ExtensionAPI): void {
 
 			// The conflict check sees where the worker will actually run: an isolated
 			// task's own fresh worktree, which no running task can be occupying.
-			const checked = validateDispatch(agent, mode, cwd, effort, worktree?.path ?? cwd);
+			const extensions = Array.isArray(params.extensions) ? (params.extensions as string[]) : undefined;
+			const noExtensions = typeof params.noExtensions === "boolean" ? params.noExtensions : undefined;
+			const checked = validateDispatch(agent, mode, cwd, effort, worktree?.path ?? cwd, { extensions, noExtensions });
 			if (!checked.ok) {
 				meter.recordRefused(checked.reason);
 				return {
@@ -386,6 +398,8 @@ export function registerHubTools(pi: ExtensionAPI): void {
 					typeof params.verify?.timeoutSeconds === "number" && Number.isFinite(params.verify.timeoutSeconds)
 						? params.verify.timeoutSeconds
 						: undefined,
+				extensions,
+				noExtensions,
 			});
 
 			const notes: string[] = [];

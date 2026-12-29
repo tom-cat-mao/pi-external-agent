@@ -15,7 +15,7 @@ import { appendFile, mkdir, readFile, readdir, stat } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import type { ExtensionAPI, SessionShutdownEvent, SessionStartEvent } from "@earendil-works/pi-coding-agent";
-import { ADAPTERS, AGENT_IDS, dshEffortToken, mergeSpawnEnv, type AgentEvent, type AgentId, type Effort, type Mode } from "../adapters.ts";
+import { ADAPTERS, AGENT_IDS, dshEffortToken, mergeSpawnEnv, piExtensionPolicySuffix, type AgentEvent, type AgentId, type Effort, type Mode } from "../adapters.ts";
 import { ensureStored, extractSummary, placeholderFor } from "../artifacts.ts";
 import { keepAwakeWhileRunning } from "../keep-awake.ts";
 import {
@@ -934,7 +934,9 @@ function startPersistentTask(
 		agent,
 		provider: adapter.provider,
 		requestedMode: mode,
-		effectivePolicy: adapter.sessionPolicy?.(mode) ?? `${adapter.session?.steerNote ?? "session"} (persistent session)`,
+		effectivePolicy:
+			(adapter.sessionPolicy?.(mode) ?? `${adapter.session?.steerNote ?? "session"} (persistent session)`) +
+			(agent === "pi" ? piExtensionPolicySuffix(extras) : ""),
 		readOnlyEnforcement: sessionReadOnlyEnforcement(agent, mode),
 		model: model
 			? {
@@ -989,7 +991,7 @@ function startPersistentTask(
 	});
 
 	driver
-		.start({ task: taskText, cwd, mode, model, effort })
+		.start({ task: taskText, cwd, mode, model, effort, extensions: extras.extensions, noExtensions: extras.noExtensions })
 		.then(() => {
 			// argv is only known once the driver has built it, so fill the frozen
 			// receipt copy the task holds from here.
@@ -1242,7 +1244,15 @@ function startOneshotTask(
 	extras: DispatchExtras = {},
 ): Task {
 	const adapter = ADAPTERS[agent];
-	const adapterDispatch = adapter.buildDispatch({ task: taskText, cwd, mode, model, effort });
+	const adapterDispatch = adapter.buildDispatch({
+		task: taskText,
+		cwd,
+		mode,
+		model,
+		effort,
+		extensions: extras.extensions,
+		noExtensions: extras.noExtensions,
+	});
 	if (
 		!Number.isInteger(adapterDispatch.promptArgIndex) ||
 		adapterDispatch.promptArgIndex < 0 ||
@@ -1447,8 +1457,35 @@ type DispatchCheck = { ok: true } | { ok: false; reason: string };
  * its own fresh worktree, so the conflict check must not refuse it over a writer
  * in the directory the caller named.
  */
-export function validateDispatch(agent: AgentId, mode: Mode, cwd: string, effort: Effort | undefined, conflictCwd: string = cwd): DispatchCheck {
+export function validateDispatch(
+	agent: AgentId,
+	mode: Mode,
+	cwd: string,
+	effort: Effort | undefined,
+	conflictCwd: string = cwd,
+	piExtensions: { extensions?: string[]; noExtensions?: boolean } = {},
+): DispatchCheck {
 	const adapter = ADAPTERS[agent];
+	const explicitExtensions = piExtensions.extensions ?? [];
+	const touchesExtensionConfig = explicitExtensions.length > 0 || piExtensions.noExtensions !== undefined;
+	if (touchesExtensionConfig && agent !== "pi") {
+		return { ok: false, reason: `extensions and noExtensions are pi-only options (requested agent "${agent}").` };
+	}
+	if (agent === "pi") {
+		for (const entry of explicitExtensions) {
+			if (typeof entry !== "string" || !entry.trim() || entry.includes("\0")) {
+				return { ok: false, reason: "pi extensions entries must be non-empty paths or builtin:<name> strings without NUL bytes." };
+			}
+		}
+		if (mode === "readonly" && (piExtensions.noExtensions === false || explicitExtensions.length > 0)) {
+			return {
+				ok: false,
+				reason:
+					"pi readonly pins --tools read,grep,find,ls, which filters out extension tools; " +
+					"extensions and noExtensions:false would not make them usable. Use mode 'write' (or 'yolo') for pi with extensions.",
+			};
+		}
+	}
 
 	// Fail closed below the adapter's floor: an adapter that declares one has no
 	// lower tier at all, and accepting the request would put a label on a run

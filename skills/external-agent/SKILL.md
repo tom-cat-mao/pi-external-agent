@@ -45,6 +45,10 @@ non-default modes also need a trusted startup directory.
   `none`); `reasonix` maps onto its relay's `disabled|low|high|max`; `qoder`
   uses `--reasoning-effort`.
 
+## pi extensions
+
+On `pi`, `--no-extensions` is the default so a child cannot dispatch grandchildren on its own. In `mode: "write"` or `"yolo"`, pass `noExtensions: false` to load pi's configured extensions (web search, etc.), and/or `extensions: ["<path-or-builtin:name>"]` to pass explicit `-e` entries; explicit `-e` entries also load alongside `--no-extensions` when `noExtensions` is left true. Both options refuse on non-pi agents and in `readonly`, which pins `--tools read,grep,find,ls` and would filter extension tools out. Dialog UI requests from loaded extensions are answered `cancelled`.
+
 ## Permission tiers
 
 `readonly` forbids mutations, `write` allows workspace edits, `yolo` removes the

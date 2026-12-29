@@ -8,7 +8,7 @@
  * after startup; `agent_settled` is the settle signal (present since pi 0.80.4).
  */
 
-import { ADAPTERS, type AgentEvent } from "../adapters.ts";
+import { ADAPTERS, piExtensionFlags, type AgentEvent } from "../adapters.ts";
 import { COMMAND_TIMEOUT_MS, StdioProcess, type SessionDriver, type SessionStartInput, type SteerResult, type TurnOutcome } from "./base.ts";
 
 // ---------------------------------------------------------------------------
@@ -73,7 +73,7 @@ export class PiRpcDriver extends StdioProcess implements SessionDriver {
 	}
 
 	buildArgv(input: SessionStartInput): string[] {
-		const argv = ["--mode", "rpc", "--no-session", "--no-extensions"];
+		const argv = ["--mode", "rpc", "--no-session", ...piExtensionFlags(input)];
 		// pi has no sandbox, so the tiers map onto the tool allowlist exactly as
 		// the one-shot path does.
 		if (input.mode === "readonly") argv.push("--tools", "read,grep,find,ls");
@@ -234,8 +234,8 @@ export class PiRpcDriver extends StdioProcess implements SessionDriver {
 		}
 		if (!obj || typeof obj !== "object") return;
 
-		// --no-extensions already suppresses extension UI requests; if a host build
-		// still emits a dialog, answer cancelled immediately so it cannot block forever.
+		// --no-extensions is the default; when extensions are enabled, answer dialog
+		// requests cancelled immediately so an extension cannot block forever on one.
 		if (obj.type === "extension_ui_request") {
 			if (
 				typeof obj.id === "string" &&

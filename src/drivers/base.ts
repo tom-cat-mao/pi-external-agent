@@ -25,6 +25,8 @@ export interface SessionStartInput {
 	mode: Mode;
 	model?: string;
 	effort?: Effort;
+	extensions?: string[];
+	noExtensions?: boolean;
 }
 
 export interface SessionDriver {

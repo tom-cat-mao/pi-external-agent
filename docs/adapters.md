@@ -36,10 +36,9 @@ Every ACP spawn passes the final `--patch` overlay, replacing dsh's `permission`
 ## Permission mappings
 
 - codex: `--sandbox read-only`/`workspace-write`/`danger-full-access`.
-- pi: readonly restricts `--tools`; with no sandbox, write and yolo are equivalent.
+- pi: readonly pins `--tools` (extension opt-ins refused); write/yolo default `--no-extensions` unless `noExtensions:false` or `-e` via `extensions`.
 - codebuddy: `default` + `--settings` (readonly)/`acceptEdits`/`bypassPermissions`.
 - claude: `dontAsk`/`acceptEdits`/`bypassPermissions` over stream-json; readonly is the CLI's `dontAsk` deny (`permissions.allow` rules and read-only Bash heuristics still apply), preempting the driver's `can_use_tool` backstop.
 - kimi (session; the `-p` spelling pins no tier): `plan`/`auto`/`yolo` over ACP, readonly fail-closed.
-- reasonix (one-shot spelling; `acp` pins no tier): `manual`/`acceptEdits`/`bypassPermissions`; deny rules and OS sandbox still apply.
 - qoder: `dont_ask` + built-in allowlist/`accept_edits`/`bypass_permissions`.
 - dsh: `DSH_PERMISSION_MODE=read-only`/`workspace-write`/`danger-full-access` (codex vocabulary); readonly and write fail closed over ACP, yolo allows escalation.

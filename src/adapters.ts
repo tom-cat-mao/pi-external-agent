@@ -168,6 +168,31 @@ export interface BuildArgsInput {
 	model?: string;
 	/** Requested reasoning effort; the adapter maps it to real CLI flags. */
 	effort?: Effort;
+	/** pi only: explicit `-e` extension paths or `builtin:<name>` entries. */
+	extensions?: string[];
+	/** pi only: false omits `--no-extensions` so pi loads its configured extensions. */
+	noExtensions?: boolean;
+}
+
+export interface PiExtensionOptions {
+	extensions?: string[];
+	noExtensions?: boolean;
+}
+
+/** `--no-extensions` stays the default; `-e` entries still load explicitly on pi. */
+export function piExtensionFlags(options: PiExtensionOptions = {}): string[] {
+	const flags: string[] = [];
+	if (options.noExtensions !== false) flags.push("--no-extensions");
+	for (const extension of options.extensions ?? []) flags.push("-e", extension);
+	return flags;
+}
+
+/** Receipt fragment naming an opted-in extension setup (empty for the default). */
+export function piExtensionPolicySuffix(options: PiExtensionOptions = {}): string {
+	const explicit = options.extensions ?? [];
+	if (options.noExtensions !== false && explicit.length === 0) return "";
+	const scope = options.noExtensions === false ? "default pi extensions enabled (no --no-extensions)" : "--no-extensions with explicit -e";
+	return explicit.length > 0 ? `; ${scope}: ${explicit.join(", ")}` : `; ${scope}`;
 }
 
 /**
@@ -1121,8 +1146,9 @@ const dshAdapter: Adapter = {
  *                                          this is harness-level enforcement)
  *   write/yolo -> no --tools flag           (full built-in tools; write and yolo
  *                                          are equivalent because bash is unrestricted)
- * `--no-extensions` is not optional hygiene: without it the child loads this very
- * extension and could dispatch grandchildren.
+ * `--no-extensions` remains the default so a child cannot dispatch grandchildren
+ * on its own. Callers can opt out (`noExtensions: false`) or pass explicit `-e`
+ * entries in write/yolo; readonly keeps the fixed built-in tool allowlist.
  */
 const piAdapter: Adapter = {
 	id: "pi",
@@ -1144,8 +1170,8 @@ const piAdapter: Adapter = {
 		steerNote: "steer command; delivered after the current tool calls finish, before the next model call",
 	},
 	enforcesReadOnly: true,
-	buildDispatch({ task, mode, model, effort }) {
-		const argv = ["--mode", "json", "--no-session", "--no-extensions"];
+	buildDispatch({ task, mode, model, effort, extensions, noExtensions }) {
+		const argv = ["--mode", "json", "--no-session", ...piExtensionFlags({ extensions, noExtensions })];
 		const readOnly = mode === "readonly";
 		if (readOnly) argv.push("--tools", "read,grep,find,ls");
 		if (model) argv.push("--model", model);
@@ -1155,9 +1181,9 @@ const piAdapter: Adapter = {
 			argv,
 			promptArgIndex: argv.length - 1,
 			cwdForwardedToCli: false,
-			effectivePolicy: readOnly
+			effectivePolicy: (readOnly
 				? "--tools read,grep,find,ls (edit/write/bash never registered)"
-				: "full built-in tools; pi has no sandbox (write and yolo are equivalent)",
+				: "full built-in tools; pi has no sandbox (write and yolo are equivalent)") + piExtensionPolicySuffix({ extensions, noExtensions }),
 			readOnlyEnforcement: readOnly ? "harness-enforced" : "not-applicable",
 			model: model
 				? {

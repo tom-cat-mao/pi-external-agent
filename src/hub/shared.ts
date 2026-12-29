@@ -205,6 +205,9 @@ export interface DispatchExtras {
 	requestedModel?: string;
 	/** Caller's raw prompt before template wrapping, used for the fleet task brief. */
 	brief?: string;
+	/** pi-only extension options (`-e` entries and whether `--no-extensions` is omitted). */
+	extensions?: string[];
+	noExtensions?: boolean;
 }
 
 export interface TaskSnapshot {

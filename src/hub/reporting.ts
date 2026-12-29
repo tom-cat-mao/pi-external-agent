@@ -11,7 +11,7 @@ import { createHash } from "node:crypto";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { type AgentToolResult, keyHint } from "@earendil-works/pi-coding-agent";
-import { ADAPTERS, AGENT_IDS, type AgentId, type Mode } from "../adapters.ts";
+import { ADAPTERS, AGENT_IDS, piExtensionPolicySuffix, type AgentId, type Mode } from "../adapters.ts";
 import { placeholderFor, readChunk } from "../artifacts.ts";
 import { SESSION_DRIVERS, hasSessionDriver } from "../drivers/index.ts";
 import { applyTemplate, loadTemplate } from "../templates.ts";
@@ -275,6 +275,8 @@ export function receiptFromStartArgs(args: Record<string, unknown>, fallbackCwd:
 			: DEFAULT_WATCHDOG_MS;
 	const model = typeof args.model === "string" ? args.model : undefined;
 	const effort = isEffort(args.effort) ? args.effort : undefined;
+	const extensions = Array.isArray(args.extensions) && args.extensions.every((entry) => typeof entry === "string") ? args.extensions : undefined;
+	const noExtensions = typeof args.noExtensions === "boolean" ? args.noExtensions : undefined;
 	// Persistent agents run a session, not a one-shot argv, so the receipt is
 	// built from the driver's own argv instead of buildDispatch's.
 	if (hasSessionDriver(agent)) {
@@ -282,7 +284,7 @@ export function receiptFromStartArgs(args: Record<string, unknown>, fallbackCwd:
 		return {
 			version: 1,
 			executable: adapter.bin,
-			argv: driver.buildArgv({ task, cwd, mode, model, effort }),
+			argv: driver.buildArgv({ task, cwd, mode, model, effort, extensions, noExtensions }),
 			promptArgIndex: -1,
 			prompt: task,
 			cwd,
@@ -292,7 +294,9 @@ export function receiptFromStartArgs(args: Record<string, unknown>, fallbackCwd:
 			agent,
 			provider: adapter.provider,
 			requestedMode: mode,
-			effectivePolicy: adapter.sessionPolicy?.(mode) ?? `${adapter.session?.steerNote ?? "session"} (persistent session)`,
+			effectivePolicy:
+				(adapter.sessionPolicy?.(mode) ?? `${adapter.session?.steerNote ?? "session"} (persistent session)`) +
+				(agent === "pi" ? piExtensionPolicySuffix({ extensions, noExtensions }) : ""),
 			readOnlyEnforcement: sessionReadOnlyEnforcement(agent, mode),
 			model: model
 				? { requested: model, forwarded: modelForwardedOnSession(agent), note: modelSessionNote(agent, model) }
@@ -306,7 +310,7 @@ export function receiptFromStartArgs(args: Record<string, unknown>, fallbackCwd:
 			transport: "persistent",
 		};
 	}
-	const adapterDispatch = adapter.buildDispatch({ task, cwd, mode, model, effort });
+	const adapterDispatch = adapter.buildDispatch({ task, cwd, mode, model, effort, extensions, noExtensions });
 	return {
 		version: 1,
 		executable: adapter.bin,
