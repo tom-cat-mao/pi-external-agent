@@ -81,7 +81,8 @@ function isSymlink(path3) {
 }
 var compositionWarnings = /* @__PURE__ */ new Map();
 function dshCompositionWarnings(options) {
-  const memo = compositionWarnings.get(options.profile);
+  const memoKey = `${options.profile}\0${options.overlay}\0${options.bin ?? "dsh"}`;
+  const memo = options.run === void 0 ? compositionWarnings.get(memoKey) : void 0;
   if (memo !== void 0) return memo;
   const probe = options.run ?? ((argv) => runDshDumpConfig(options.bin ?? "dsh", argv));
   const outcome = probe(dshDumpArgv(options.profile, options.overlay));
@@ -91,7 +92,7 @@ function dshCompositionWarnings(options) {
     ];
   }
   const warnings = compositionViolations(outcome.dump, options);
-  compositionWarnings.set(options.profile, warnings);
+  if (options.run === void 0) compositionWarnings.set(memoKey, warnings);
   return warnings;
 }
 function dshDumpArgv(profile, overlay) {
@@ -120,14 +121,16 @@ function probeEnv() {
   return env;
 }
 var ROW_START = /^- id:\s*(\S+)\s*$/;
-var PATCHED_BY = /patched by ([^,\s]+)/g;
+var PATCHED_BY = /patched by (.+)$/;
 function configRows(dump) {
   const rows = /* @__PURE__ */ new Map();
   let pendingPatch;
   let current;
   for (const line of dump.split("\n")) {
     if (line.trimStart().startsWith("#")) {
-      for (const marker of line.matchAll(PATCHED_BY)) pendingPatch = marker[1];
+      const match = PATCHED_BY.exec(line.trimEnd());
+      const winner = match?.[1].split(/,\s*/).map((part) => part.trim()).filter(Boolean).at(-1);
+      if (winner) pendingPatch = winner;
       continue;
     }
     const start = ROW_START.exec(line);
@@ -142,16 +145,25 @@ function configRows(dump) {
   return rows;
 }
 function rowValue(row, key) {
-  const pattern = new RegExp(`^\\s+${key}:\\s*(.+?)\\s*$`);
+  const pattern = new RegExp(`^(\\s+)${key}:\\s*(.+?)\\s*$`);
   for (let index = 0; index < row.lines.length; index += 1) {
     const header = /^(\s+)config:\s*$/.exec(row.lines[index]);
     if (!header) continue;
     const indent = header[1].length;
-    for (const line of row.lines.slice(index + 1)) {
+    for (let cursor = index + 1; cursor < row.lines.length; cursor += 1) {
+      const line = row.lines[cursor];
       const lineIndent = /^\s*/.exec(line)[0].length;
       if (line.trim() && lineIndent <= indent) break;
       const match = pattern.exec(line);
-      if (match) return match[1];
+      if (!match) continue;
+      const valueIndent = match[1].length;
+      const parts = [stripYamlComment(line.slice(valueIndent + key.length + 1)).trim()];
+      for (const next of row.lines.slice(cursor + 1)) {
+        const nextIndent = /^\s*/.exec(next)[0].length;
+        if (!next.trim() || nextIndent <= valueIndent || /^\s+[^\s:#]+:\s*/.test(next)) break;
+        parts.push(stripYamlComment(next).trim());
+      }
+      return parts.join(" ");
     }
   }
   return void 0;
@@ -221,38 +233,56 @@ function describe(err) {
 
 // src/adapters.ts
 var EFFORT_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+var CODEX_SUPPORTED_EFFORTS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 function codexEffortToken(effort) {
+  if (!CODEX_SUPPORTED_EFFORTS.includes(effort)) {
+    throw new Error(`codex: unsupported reasoning effort ${JSON.stringify(effort)}`);
+  }
   return effort === "off" ? "none" : effort;
 }
-var REASONIX_EFFORT_TOKENS = {
-  off: "disabled",
-  minimal: "low",
-  low: "low",
-  medium: "high",
-  high: "high",
-  xhigh: "max",
-  max: "max"
-};
-function reasonixEffortToken(effort) {
-  return REASONIX_EFFORT_TOKENS[effort];
+function codexSandboxMode(mode) {
+  if (mode === "readonly") return "read-only";
+  if (mode === "write") return "workspace-write";
+  if (mode === "yolo") return "danger-full-access";
+  throw new Error(`codex: unsupported mode ${JSON.stringify(mode)} (expected readonly, write, or yolo)`);
 }
-var DSH_EFFORT_TOKENS = {
-  off: "off",
-  minimal: "low",
-  low: "low",
-  medium: "high",
-  high: "high",
-  xhigh: "max",
-  max: "max"
+var DSH_EFFORT_CANDIDATES = {
+  off: ["off", "none", "disabled"],
+  minimal: ["minimal", "low"],
+  low: ["low"],
+  medium: ["medium", "high"],
+  high: ["high"],
+  xhigh: ["xhigh", "max"],
+  max: ["max"]
 };
-function dshEffortToken(effort) {
-  return DSH_EFFORT_TOKENS[effort];
+function dshEffortCandidates(effort) {
+  return [...DSH_EFFORT_CANDIDATES[effort]];
 }
 function dshPermissionMode(mode) {
   return mode === "readonly" ? "read-only" : mode === "write" ? "workspace-write" : "danger-full-access";
 }
 var DSH_ONESHOT_EFFORT_REFUSAL = "dsh forwards reasoning effort only inside an ACP session (session/set_config_option reasoning_effort); its one-shot headless profile has no effort knob, so the request is refused rather than dropped. Drop the effort parameter, or run dsh over its persistent session.";
-var READ_ONLY_ENFORCEMENTS = ["harness-enforced", "cli-mode", "driver-rejected-prompts", "plan-mode-guard", "not-enforced", "not-applicable"];
+function piExtensionFlags(options = {}) {
+  const flags = [];
+  if (options.noExtensions !== false) flags.push("--no-extensions");
+  for (const extension of options.extensions ?? []) flags.push("-e", extension);
+  return flags;
+}
+function piExtensionPolicySuffix(options = {}) {
+  const explicit = options.extensions ?? [];
+  if (options.noExtensions !== false && explicit.length === 0) return "";
+  const scope = options.noExtensions === false ? "default pi extensions enabled (no --no-extensions)" : "--no-extensions with explicit -e";
+  return explicit.length > 0 ? `; ${scope}: ${explicit.join(", ")}` : `; ${scope}`;
+}
+var READ_ONLY_ENFORCEMENTS = [
+  "harness-enforced",
+  "best-effort",
+  "cli-mode",
+  "driver-rejected-prompts",
+  "plan-mode-guard",
+  "not-enforced",
+  "not-applicable"
+];
 function mergeSpawnEnv(base, extra) {
   const merged = { ...base };
   for (const [key, value] of Object.entries(extra)) {
@@ -282,20 +312,34 @@ function parseCodexLine(line) {
       text: `in=${u.input_tokens ?? 0} out=${u.output_tokens ?? 0} cached=${u.cached_input_tokens ?? 0}`
     };
   }
+  if (obj.type === "turn.failed") {
+    const message = obj.error?.message ?? obj.message;
+    return message ? { kind: "error", text: String(message) } : { kind: "error", text: "codex turn failed" };
+  }
+  if (obj.type === "error") {
+    return obj.message ? { kind: "error", text: String(obj.message) } : { kind: "error", text: "codex stream error" };
+  }
   const item = obj.item;
   if (!item) return null;
+  if (obj.type === "item.started") {
+    if (item.type === "command_execution") return { kind: "tool", text: `$ ${item.command ?? ""}`.trim() };
+    if (item.type === "file_change") {
+      const paths = Array.isArray(item.changes) ? item.changes.map((c) => c?.path).filter(Boolean).join(", ") : "";
+      return { kind: "tool", text: `edit ${paths}`.trim() };
+    }
+    return null;
+  }
+  if (obj.type !== "item.completed") return null;
   switch (item.type) {
     case "agent_message":
       return item.text ? { kind: "message", text: item.text } : null;
     case "reasoning":
       return item.text ? { kind: "reasoning", text: item.text } : null;
-    case "error":
-      return item.message ? { kind: "warning", text: item.message } : null;
-    case "command_execution":
-      return { kind: "tool", text: `$ ${item.command ?? ""}`.trim() };
-    case "file_change":
-    case "patch_apply":
-      return { kind: "tool", text: `edit ${item.path ?? ""}`.trim() };
+    case "error": {
+      if (!item.message) return null;
+      const warning = item.severity === "warning" || /warning/i.test(String(item.message));
+      return { kind: warning ? "warning" : "error", text: String(item.message) };
+    }
     default:
       return null;
   }
@@ -308,17 +352,17 @@ function codexFamily(id, bin, provider, useFor, session) {
     useFor,
     defaultMode: "yolo",
     maxMode: "yolo",
-    // The codex protocol tops out at "xhigh"; "max" is a pi/claude-family level.
-    supportedEfforts: ["off", "minimal", "low", "medium", "high", "xhigh"],
+    // Codex models may advertise "max" in model/list; per-model checks run at session start.
+    supportedEfforts: [...CODEX_SUPPORTED_EFFORTS],
     session,
     enforcesReadOnly: true,
     buildDispatch({ task, cwd, mode, model, effort }) {
       const argv = ["exec", "--json", "--skip-git-repo-check", "-C", cwd];
-      const sandbox = mode === "readonly" ? "read-only" : mode === "write" ? "workspace-write" : "danger-full-access";
+      const sandbox = codexSandboxMode(mode);
       argv.push("--sandbox", sandbox);
       if (model) argv.push("--model", model);
-      const token = effort ? codexEffortToken(effort) : void 0;
-      if (token) argv.push("-c", `model_reasoning_effort="${token}"`);
+      const token = effort !== void 0 ? codexEffortToken(effort) : void 0;
+      if (token) argv.push("--effort", token);
       argv.push(task);
       return {
         argv,
@@ -330,7 +374,7 @@ function codexFamily(id, bin, provider, useFor, session) {
         effort: effortReceipt(
           effort,
           true,
-          `Passed as -c model_reasoning_effort="${token}" (${effort === "off" ? "off is spelled none in this family" : "config override; no dedicated flag exists"}).`
+          `Passed as --effort ${token} (${effort === "off" ? "off is spelled none in this family" : "0.180 exec flag, alias reasoning_effort"}).`
         )
       };
     },
@@ -397,8 +441,8 @@ function buildReadonlySettings() {
   const quotedHookPath = `'${hookPath.replaceAll("'", `'\\''`)}'`;
   return JSON.stringify({
     permissions: {
-      allow: ["Read", "Grep", "Glob", "LS", "WebSearch", "WebFetch"],
-      deny: ["Edit", "Write", "MultiEdit", "NotebookEdit"]
+      allow: ["Read", "Grep", "Glob", "NotebookRead", "WebSearch", "WebFetch"],
+      deny: ["Edit", "Write", "MultiEdit", "NotebookEdit", "NotebookWrite", "PowerShell", "Agent", "Task", "DelegateTool"]
     },
     hooks: {
       PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: `node ${quotedHookPath}` }] }]
@@ -420,6 +464,7 @@ function claudeFamily(id, bin, provider, useFor, supportedEfforts, outputFormat,
     degraded,
     buildDispatch({ task, mode, model, effort }) {
       const argv = ["-p", task, "--output-format", outputFormat];
+      if (id === "claude" && outputFormat === "stream-json") argv.push("--verbose");
       const settingsJson = mode === "readonly" && !streamJsonMapping ? readonlySettings?.() : void 0;
       const permissionMode = settingsJson ? "default" : streamJsonMapping ? mode === "readonly" ? "dontAsk" : mode === "write" ? "acceptEdits" : "bypassPermissions" : mode === "readonly" ? "plan" : mode === "write" ? "acceptEdits" : yoloPermissionMode ?? "acceptEdits";
       argv.push("--permission-mode", permissionMode);
@@ -443,27 +488,27 @@ var KIMI_ONESHOT_TIER_REFUSAL = "kimi's one-shot print spelling is yolo-only: -p
 var KIMI_ONESHOT_EFFORT_REFUSAL = "kimi forwards reasoning effort only inside its ACP session (session/set_config_option thinking); its one-shot print spelling has no effort knob, so the request is refused rather than dropped. Drop the effort parameter, or run kimi over its persistent session.";
 function kimiSessionPolicy(mode) {
   if (mode === "readonly") {
-    return "kimi plan mode: the guard vetoes Write/Edit before approval (every other mode quietly approves in-workspace writes and edits), and the driver rejects every session/request_permission as a fail-closed backstop";
+    return "kimi plan mode (2.11.1): plan guard vetoes direct Write/Edit (plan file excepted), TaskStop and CronCreate/CronDelete before approval, and the driver rejects every session/request_permission; read-only Bash and allow-listed read tools run unasked. Delegated subagents do not inherit plan state and can write inside a git workspace without an ask";
   }
   if (mode === "write") {
-    return "kimi auto mode: the dangerous-command ask does not fire (the guard short-circuits in auto, and auto-mode-approve then approves every tool call), so dangerous Bash runs unasked; the driver allows any ask a user-configured rule still raises, and AskUserQuestion is denied";
+    return "kimi auto mode (Never Ask): auto-mode-approve approves tool calls so dangerous Bash runs unasked and user ask rules do not prompt; AskUserQuestion is denied by policy; deny rules and managed deny/ask rules still bind (managed asks are allowed by driver)";
   }
-  return "kimi yolo mode: dangerous-command asks survive and the driver allows them (write/auto raises none); AskUserQuestion is approved";
+  return "kimi yolo mode (upstream Ask When Needed): dangerous-command, sensitive-file, .git and user/managed ask asks survive and the driver allows once; AskUserQuestion is answered with its first option";
 }
 var kimiAdapter = {
   id: "kimi",
   bin: "kimi",
   provider: "Moonshot",
-  useFor: "Execution workhorse like codex and pi: code writing and task execution. All three tiers are real over its ACP session; write and yolo differ in how kimi's own asks are handled (auto raises none).",
+  useFor: "Execution workhorse like codex and pi: code writing and task execution. All three tiers run over its ACP session; write (auto) skips asks and yolo keeps dangerous asks that the driver approves.",
   defaultMode: "yolo",
   maxMode: "yolo",
   // The one-shot spelling's floor does not apply to the session path, which
   // serves every tier (see KIMI_ONESHOT_TIER_REFUSAL for the print-mode floor).
   supportedEfforts: EFFORT_LEVELS,
   session: {
-    steer: false,
+    steer: true,
     followUp: true,
-    steerNote: "none: a concurrent session/prompt during an active turn is rejected (-32600) and kimi advertises no steer method, so guidance waits for the turn to end"
+    steerNote: "_session/steering when initialize top-level _meta.steering.supported is true (otherwise steer refuses and follow-up works); concurrent session/prompt is never used for steer"
   },
   sessionPolicy: kimiSessionPolicy,
   // Not a sandbox: the plan-mode guard plus the driver's rejections are the
@@ -527,102 +572,38 @@ var kimiAdapter = {
     return null;
   }
 };
-var reasonixAdapter = {
-  id: "reasonix",
-  bin: "reasonix",
-  provider: "DeepSeek-native (esengine/deepseek-reasonix)",
-  useFor: "Execution workhorse like codex and pi, running on a DeepSeek-native harness tuned for prefix-cache stability. Default model is og/deepseek-v4-flash via the user's own relay; omit the model parameter unless a different provider is genuinely needed. yolo is bounded: deny rules and the OS bash sandbox still apply.",
-  defaultMode: "yolo",
-  maxMode: "yolo",
-  supportedEfforts: EFFORT_LEVELS,
-  // `reasonix --acp` (verified v1.38.1): initialize advertises
-  // _meta["reasonix.io"].sessionSteer.method, which is the only supported
-  // way to steer — never hardcode it. Note: the ACP entry point accepts
-  // --model but neither --permission-mode nor --effort, so permissions are
-  // answered over session/request_permission and effort cannot be forwarded.
-  session: {
-    steer: true,
-    followUp: true,
-    steerNote: "advertised sessionSteer method; steer_accepted injects at the next step boundary, queued_followup means it missed the turn"
-  },
-  enforcesReadOnly: true,
-  // Over ACP — the path every dispatch takes, since a session driver exists —
-  // nothing pins the tier (`acp` rejects --permission-mode), so readonly
-  // rests on this driver rejecting session/request_permission prompts. That
-  // only confines while the CLI boots sessions in Ask (≤1.38.7); from 1.38.8
-  // it hardcodes workspace-write and readonly stops confining silently.
-  readonlyEnforcement: "driver-rejected-prompts",
-  buildDispatch({ task, cwd, mode, model, effort }) {
-    const argv = ["run", "--output-format", "stream-json", "--dir", cwd];
-    const permissionMode = mode === "readonly" ? "manual" : mode === "write" ? "acceptEdits" : "bypassPermissions";
-    argv.push("--permission-mode", permissionMode);
-    if (model) argv.push("--model", model);
-    const mapped = effort ? reasonixEffortToken(effort) : void 0;
-    if (mapped) argv.push("--effort", mapped);
-    argv.push(task);
-    return {
-      argv,
-      promptArgIndex: argv.length - 1,
-      cwdForwardedToCli: true,
-      effectivePolicy: `--permission-mode ${permissionMode}` + (mode === "yolo" ? " (deny rules and OS bash sandbox still apply)" : ""),
-      // This one-shot spelling is the only path where a tier is pinned: the
-      // CLI fails ask decisions closed headless. The ACP path pins nothing
-      // and carries readonlyEnforcement above instead — see its comment.
-      readOnlyEnforcement: mode === "readonly" ? "harness-enforced" : "not-applicable",
-      model: model ? {
-        requested: model,
-        forwarded: true,
-        note: "Passed as --model; accepts a configured provider name, a bare model id, or a provider/model reference."
-      } : { forwarded: false, note: "No model override requested; the configured default_model applies." },
-      effort: effortReceipt(
-        effort,
-        true,
-        effort ? `Passed as --effort ${mapped} (mapped from "${effort}" onto the og relay's declared DeepSeek vocabulary disabled|low|high|max).` : "No effort override requested; the provider's default_effort (max) applies."
-      )
-    };
-  },
-  parseEvent(line) {
-    let obj;
-    try {
-      obj = JSON.parse(line);
-    } catch {
+function qoderEffortArg(effort) {
+  return effort === "off" ? "none" : effort;
+}
+function qoderResultUsage(rec) {
+  const usage = claudeUsage(rec);
+  if (!usage) return void 0;
+  if (!usage.in && !usage.out && !usage.cached) return void 0;
+  return usage;
+}
+function qoderResultEvent(rec) {
+  const text = typeof rec.result === "string" ? rec.result : "";
+  const nonSuccessSubtype = typeof rec.subtype === "string" && rec.subtype !== "success";
+  const errors = Array.isArray(rec.errors) ? rec.errors.filter((item) => typeof item === "string" && item.trim().length > 0) : [];
+  const failed = rec.is_error === true || nonSuccessSubtype || errors.length > 0 || /^API Error/i.test(text);
+  const detail = errors.length > 0 ? errors.join("; ") : text || (typeof rec.error_message === "string" && rec.error_message.trim() ? rec.error_message.trim() : "") || (typeof rec.terminal_reason === "string" && rec.terminal_reason.trim() ? rec.terminal_reason : "") || (nonSuccessSubtype ? String(rec.subtype) : "");
+  const event = failed ? { kind: "error", text: detail || "agent reported is_error without detail" } : { kind: "message", text };
+  const usage = qoderResultUsage(rec);
+  if (usage) event.usage = usage;
+  if (typeof rec.total_cost_usd === "number" && rec.total_cost_usd !== 0) event.costUsd = rec.total_cost_usd;
+  return event;
+}
+function parseQoderStreamLine(line) {
+  try {
+    const obj = JSON.parse(line);
+    if (obj && typeof obj === "object" && obj.type === "result") {
+      if (typeof obj.subtype === "string" || obj.is_error === true) return qoderResultEvent(obj);
       return null;
     }
-    if (obj.type === "result") {
-      if (obj.is_error) return { kind: "error", text: String(obj.result ?? "unknown error") };
-      return obj.result ? { kind: "message", text: String(obj.result) } : null;
-    }
-    switch (obj.kind) {
-      case "message":
-        if (obj.text) return { kind: "message", text: obj.text };
-        return obj.reasoning ? { kind: "reasoning", text: obj.reasoning } : null;
-      case "tool_dispatch": {
-        const t = obj.tool;
-        if (!t || t.partial) return null;
-        return { kind: "tool", text: `${t.name ?? ""} ${String(t.args ?? "")}`.trim().slice(0, 200) };
-      }
-      case "tool_result": {
-        const t = obj.tool;
-        if (t?.err) return { kind: "warning", text: `${t.name ?? "tool"} failed: ${t.err}` };
-        return null;
-      }
-      case "usage": {
-        const u = obj.usage;
-        if (!u) return null;
-        return {
-          kind: "usage",
-          text: `in=${u.promptTokens ?? 0} out=${u.completionTokens ?? 0} cached=${u.cacheHitTokens ?? 0}`
-        };
-      }
-      case "retrying":
-        return { kind: "warning", text: `retry ${obj.retryAttempt ?? "?"}/${obj.retryMax ?? "?"}` };
-      case "notice":
-        return obj.level === "warn" && obj.text ? { kind: "warning", text: obj.text } : null;
-      default:
-        return null;
-    }
+  } catch {
   }
-};
+  return parseClaudeFamilyStreamLine(line);
+}
 function qoderPermissionArgs(mode) {
   const permissionMode = mode === "readonly" ? "dont_ask" : mode === "write" ? "accept_edits" : "bypass_permissions";
   const argv = ["--permission-mode", permissionMode];
@@ -643,12 +624,12 @@ function qoderPermissionArgs(mode) {
 }
 function qoderEffectivePolicy(mode) {
   if (mode === "readonly") {
-    return "--permission-mode dont_ask (ask is denied) + --tools Read,Grep,Glob,WebSearch,WebFetch + --settings disableAllHooks; MCP servers disabled; Agent launches denied";
+    return "--permission-mode dont_ask (asks are denied, never auto-approved) + --tools Read,Grep,Glob,WebSearch,WebFetch + --settings disableAllHooks; MCP servers disabled; Agent launches denied";
   }
   if (mode === "write") {
-    return "--permission-mode accept_edits (in-directory edits auto-approved; every other permission request is refused, never auto-allowed); non-default modes require a trusted startup directory";
+    return "--permission-mode accept_edits (in-directory edits auto-approved; every other permission request is refused, never auto-allowed); headless -p/non-TTY cwd is auto-trusted and session init permissionMode is verified";
   }
-  return "--permission-mode bypass_permissions (no sandbox); non-default modes require a trusted startup directory";
+  return "--permission-mode bypass_permissions (no sandbox); headless -p/non-TTY cwd is auto-trusted and session init permissionMode is verified";
 }
 var qoderAdapter = {
   id: "qoder",
@@ -661,14 +642,14 @@ var qoderAdapter = {
   session: {
     steer: true,
     followUp: true,
-    steerNote: 'documented stream-json priority "next" + shouldQuery false, injected at the next step boundary of the active turn, never an interrupt; steering needs an announced stable qodercli >= 1.1.49 (our documented-SDK pairing baseline) and is otherwise refused with the reported version'
+    steerNote: 'stream-json priority "next" (step boundary of the active turn on qodercli >= 1.2.6 concurrent input pump), never "now" or an interrupt; unstarted steers left at turn end are cancelled via cancel_async_message; steering needs a stable qodercli >= 1.2.6'
   },
   sessionPolicy: qoderEffectivePolicy,
   enforcesReadOnly: true,
   buildDispatch({ task, mode, model, effort }) {
     const argv = ["-p", task, "--output-format", "stream-json", ...qoderPermissionArgs(mode)];
     if (model) argv.push("--model", model);
-    if (effort) argv.push("--reasoning-effort", effort);
+    if (effort) argv.push("--reasoning-effort", qoderEffortArg(effort));
     return {
       argv,
       promptArgIndex: 1,
@@ -679,11 +660,11 @@ var qoderAdapter = {
       effort: effortReceipt(
         effort,
         true,
-        `Passed to the target CLI as --reasoning-effort; Qoder's documented vocabulary is disabled|off|none|low|medium|high|xhigh|max (the extension's "minimal" is not offered).`
+        `Passed to the target CLI as --reasoning-effort (public "off" is normalized to Qoder's canonical token "none"; Qoder also accepts disabled/off aliases, minimal is not offered).`
       )
     };
   },
-  parseEvent: parseClaudeFamilyStreamLine
+  parseEvent: parseQoderStreamLine
 };
 var DSH_ONESHOT_PROFILE = "headless";
 var dshAdapter = {
@@ -699,7 +680,7 @@ var dshAdapter = {
     followUp: true,
     steerNote: "none: dsh ACP permits only one in-flight prompt and advertises no steer method, so guidance waits for the turn to end and must use follow-up"
   },
-  sessionPolicy: (mode) => `DSH_PERMISSION_MODE=${dshPermissionMode(mode)} with --patch replacing dsh's permission row config (the three presets are restated and defaultPreset reads that variable, so a profile default cannot outrank it; dsh's own sandbox enforces the tier; ` + (mode === "yolo" ? "the driver allows permission escalations, as this tier is full access)" : "the driver denies session/request_permission escalations, so the sandbox boundary fails closed)"),
+  sessionPolicy: (mode) => `DSH_PERMISSION_MODE=${dshPermissionMode(mode)} with --patch replacing dsh's permission row config (the three presets are restated and defaultPreset reads that variable, so a profile default cannot outrank it; dsh's own sandbox enforces the tier; ` + (mode === "yolo" ? "the driver allows permission escalations, as this tier is full access)" : "the driver selects the reject_once option for session/request_permission escalations, denying that sandbox escalation so the tier boundary fails closed while the turn continues)"),
   enforcesReadOnly: true,
   buildDispatch({ task, mode, model, effort }) {
     const overlay = dshOverlayPath();
@@ -742,6 +723,31 @@ var dshAdapter = {
     return { kind: "message", text: line };
   }
 };
+function createPiEventParser() {
+  let pendingError;
+  return (line) => {
+    let obj;
+    try {
+      obj = JSON.parse(line);
+    } catch {
+      return null;
+    }
+    if (!obj || typeof obj !== "object") return null;
+    if (obj.type === "agent_start" || obj.type === "turn_start") pendingError = void 0;
+    if (obj.type === "message_end" && obj.message?.role === "assistant") {
+      pendingError = obj.message.stopReason === "error" ? typeof obj.message.errorMessage === "string" && obj.message.errorMessage ? obj.message.errorMessage : "assistant response stopped with error" : void 0;
+      if (obj.message.stopReason === "error") return null;
+    }
+    if (obj.type === "auto_retry_end" && obj.success === false) return null;
+    if (obj.type === "agent_settled") {
+      if (!pendingError) return null;
+      const text = pendingError.slice(0, 500);
+      pendingError = void 0;
+      return { kind: "error", text };
+    }
+    return piAdapter.parseEvent(line);
+  };
+}
 var piAdapter = {
   id: "pi",
   bin: "pi",
@@ -759,8 +765,8 @@ var piAdapter = {
     steerNote: "steer command; delivered after the current tool calls finish, before the next model call"
   },
   enforcesReadOnly: true,
-  buildDispatch({ task, mode, model, effort }) {
-    const argv = ["--mode", "json", "--no-session", "--no-extensions"];
+  buildDispatch({ task, mode, model, effort, extensions, noExtensions }) {
+    const argv = ["--mode", "json", "--no-session", ...piExtensionFlags({ extensions, noExtensions })];
     const readOnly = mode === "readonly";
     if (readOnly) argv.push("--tools", "read,grep,find,ls");
     if (model) argv.push("--model", model);
@@ -770,7 +776,7 @@ var piAdapter = {
       argv,
       promptArgIndex: argv.length - 1,
       cwdForwardedToCli: false,
-      effectivePolicy: readOnly ? "--tools read,grep,find,ls (edit/write/bash never registered)" : "full built-in tools; pi has no sandbox (write and yolo are equivalent)",
+      effectivePolicy: (readOnly ? "--tools read,grep,find,ls (edit/write/bash never registered)" : "full built-in tools; pi has no sandbox (write and yolo are equivalent)") + piExtensionPolicySuffix({ extensions, noExtensions }),
       readOnlyEnforcement: readOnly ? "harness-enforced" : "not-applicable",
       model: model ? {
         requested: model,
@@ -780,10 +786,11 @@ var piAdapter = {
       effort: effortReceipt(
         effort,
         true,
-        "Passed to the child pi as --thinking; if the model parameter also carries a :<thinking> suffix, both are forwarded and pi's CLI resolves precedence."
+        "Passed to the child pi as --thinking (clamped to the model's thinkingLevelMap when unsupported; persistent sessions warn on clamp). If model also carries :<thinking>, both are passed."
       )
     };
   },
+  createEventParser: createPiEventParser,
   parseEvent(line) {
     let obj;
     try {
@@ -853,13 +860,66 @@ var piAdapter = {
     return null;
   }
 };
+function claudeSessionPolicy(mode) {
+  if (mode === "readonly") {
+    return "persistent claude stream-json: --permission-mode dontAsk with --permission-prompts host. The CLI itself denies unapproved tools and skips can_use_tool callbacks; permissions.allow rules, read-only Bash auto-approval and configured hooks still apply, and the driver's can_use_tool deny is only a backstop.";
+  }
+  if (mode === "write") {
+    return "persistent claude stream-json: --permission-mode acceptEdits with --permission-prompts host. File edits auto-approve in the CLI and every residual can_use_tool prompt reaching the driver is auto-allowed (broader than acceptEdits alone); deny rules and hooks still bind.";
+  }
+  return "persistent claude stream-json: --permission-mode bypassPermissions with --permission-prompts host. Permission checks are bypassed in the CLI and any residual host can_use_tool prompts (for example explicit ask rules or safety checks) are auto-allowed by the driver.";
+}
+var CODEBUDDY_ONESHOT_EFFORT_OFF_REFUSAL = 'codebuddy one-shot passes effort as --effort <minimal|low|medium|high|xhigh|max>, and the CLI silently ignores "--effort off" (verified 2.192.0). Thinking-off is applied over the persistent ACP session as session/set_config_option thought_level=disabled when the selected model advertises it. Drop effort or run codebuddy over its persistent session.';
+function codebuddySessionPolicy(mode) {
+  if (mode === "readonly") {
+    return "CodeBuddy ACP readonly: --permission-mode dontAsk + --settings allow/deny rules (write tools, PowerShell and Agent/Task/DelegateTool denied) + PreToolUse read-only Bash hook (dontAsk and hook denies are silent tool refusals that keep the turn alive; Bash hook allows are heuristic best-effort, not an OS sandbox; driver selects reject on stray permission asks, which denies and cancels that prompt turn on CLI stdio)";
+  }
+  if (mode === "write") {
+    return "CodeBuddy ACP write: --permission-mode acceptEdits + driver allows residual permission asks with allow_once. Not a workspace-write boundary: acceptEdits auto-approves Edit tools without a directory check, and Bash asks are driver-allowed.";
+  }
+  return "CodeBuddy ACP yolo: --permission-mode fullAccess (session mode=fullAccess, skips permission and dangerous-command prompts; permissions.deny still highest priority). Steer uses session/steer with contentBlocks.";
+}
+var codebuddyBase = claudeFamily(
+  "codebuddy",
+  "codebuddy",
+  "Tencent CodeBuddy",
+  "Fast repository explorer that leans toward codebase understanding and locating feature modules, but is a full execution agent too: all tiers open, yolo by default (fullAccess over ACP, bypassPermissions one-shot).",
+  // Session path supports off via thought_level=disabled when the selected model advertises it;
+  // one-shot --effort off is refused in buildDispatch below.
+  EFFORT_LEVELS,
+  "stream-json",
+  "bypassPermissions",
+  void 0,
+  {
+    steer: true,
+    followUp: true,
+    steerNote: "session/steer RPC with contentBlocks: steered:true queues guidance into the active turn for the next model step boundary (not confirmed applied); steered:false is not applied"
+  },
+  buildReadonlySettings,
+  false,
+  "best-effort"
+);
+var codebuddyAdapter = {
+  ...codebuddyBase,
+  sessionPolicy: codebuddySessionPolicy,
+  buildDispatch(input) {
+    const dispatch = codebuddyBase.buildDispatch(input);
+    if (input.effort !== "off") return dispatch;
+    return {
+      ...dispatch,
+      argv: dispatch.argv.filter((token, index, all) => token !== "--effort" && all[index - 1] !== "--effort"),
+      effort: effortReceipt(input.effort, false, `NOT forwarded on one-shot: ${CODEBUDDY_ONESHOT_EFFORT_OFF_REFUSAL}`),
+      refusal: CODEBUDDY_ONESHOT_EFFORT_OFF_REFUSAL
+    };
+  }
+};
 var ADAPTERS = {
   codex: codexFamily(
     "codex",
     "codex",
     "OpenAI",
     "Primary workhorse for code writing and task execution. Runs unsandboxed (yolo) by default, which real implementation work usually requires.",
-    // `codex app-server` (experimental; verified 0.153.4) takes the same
+    // `codex app-server` (experimental; verified 0.180.0) takes the same
     // ReasoningEffort vocabulary and also spells "off" as "none".
     {
       steer: true,
@@ -869,66 +929,38 @@ var ADAPTERS = {
   ),
   pi: piAdapter,
   kimi: kimiAdapter,
-  codebuddy: claudeFamily(
-    "codebuddy",
-    "codebuddy",
-    "Tencent CodeBuddy",
-    "Fast repository explorer that leans toward codebase understanding and locating feature modules, but is a full execution agent too: all tiers open, yolo (bypassPermissions) by default like codex.",
-    ["minimal", "low", "medium", "high", "xhigh", "max"],
-    // stream-json: the json format is pretty-printed multi-line and defeats
-    // line-framed parsing (the lost-answer bug fixed on 2026-08-17).
-    "stream-json",
-    "bypassPermissions",
-    void 0,
-    // `codebuddy --acp` (verified 2.147.0): --permission-mode, --model and
-    // --effort are all accepted alongside --acp. Steering is a second
-    // session/prompt while the turn is active; it lands at the next model
-    // step boundary, or becomes a follow-up if the turn is inside one long
-    // tool call.
-    {
-      steer: true,
-      followUp: true,
-      steerNote: "second session/prompt on the active session; injected at the next model step boundary"
-    },
-    // Readonly maps to default mode + runtime-built --settings (silent deny
-    // rules + Bash hook) instead of plan mode, whose auto-rejected permission
-    // requests cancel an ACP turn outright.
-    buildReadonlySettings
-  ),
-  claude: claudeFamily(
-    "claude",
-    "claude",
-    "Anthropic",
-    "Full coding agent on the Claude Code CLI, driven over stream-json with steer/follow-up like codebuddy: all tiers open, yolo default. Shares pi's own gateway, so no model diversity.",
-    ["low", "medium", "high", "xhigh", "max"],
-    "stream-json",
-    // claude-family supports bypassPermissions for yolo mode
-    "bypassPermissions",
-    // Callable, but nothing here has met a real claude endpoint yet: the
-    // stream-json session work is fixture-tested only, so the tool output
-    // carries that caveat until a live run retires it.
-    "unverified against a real endpoint; fixture-tested only",
-    // Claude-family supports persistent sessions via stream-json channel;
-    // initialize handshake + system/init + can_use_tool control requests +
-    // user message frames with uuid for steering. Verified against official
-    // docs that describe --input-format stream-json contract.
-    {
-      steer: true,
-      followUp: true,
-      steerNote: "LF-framed user messages with uuid; sent as priority next / shouldQuery false at next step boundary when active turn detected"
-    },
-    void 0,
-    // no readonlySettings for claude
-    true,
-    // use stream-json mapping
-    // readonly is bounded by the CLI itself: under dontAsk claude denies
-    // every tool the user has not pre-approved, so the driver's
-    // can_use_tool deny is a backstop the CLI preempts, not the enforcer.
-    // User permissions.allow rules and claude's read-only Bash heuristics
-    // still apply under dontAsk (see docs/adapters.md).
-    "cli-mode"
-  ),
-  reasonix: reasonixAdapter,
+  codebuddy: codebuddyAdapter,
+  claude: {
+    ...claudeFamily(
+      "claude",
+      "claude",
+      "Anthropic",
+      "Full coding agent on the Claude Code CLI, driven over stream-json with steer/follow-up like codebuddy: all tiers open, yolo default. Shares pi's own gateway, so no model diversity.",
+      ["low", "medium", "high", "xhigh", "max"],
+      "stream-json",
+      // claude-family supports bypassPermissions for yolo mode
+      "bypassPermissions",
+      // Statically aligned with Claude Code 2.1.358 / SDK 0.3.358 and
+      // fixture-tested only; no real claude endpoint was executed.
+      "not live-tested; fixture-tested only (protocol statically aligned with Claude Code 2.1.358 / SDK 0.3.358)",
+      {
+        steer: true,
+        followUp: true,
+        steerNote: "LF-framed user messages with uuid; sent as priority next / shouldQuery false to fold into the active turn's tool loop at the next step boundary, or miss (stay queued as context for a later turn) when it misses the active loop; never starts a turn and is not confirmed applied"
+      },
+      void 0,
+      // no readonlySettings for claude
+      true,
+      // use stream-json mapping
+      // readonly is bounded by the CLI itself: under dontAsk claude denies
+      // every tool the user has not pre-approved, so the driver's
+      // can_use_tool deny is a backstop the CLI preempts, not the enforcer.
+      // User permissions.allow rules and claude's read-only Bash heuristics
+      // still apply under dontAsk (see docs/adapters.md).
+      "cli-mode"
+    ),
+    sessionPolicy: claudeSessionPolicy
+  },
   qoder: qoderAdapter,
   dsh: dshAdapter
 };
@@ -1003,10 +1035,12 @@ function enforcementDisplay(receipt) {
   switch (receipt.readOnlyEnforcement) {
     case "harness-enforced":
       return "harness-enforced";
+    case "best-effort":
+      return "best-effort (settings deny rules + read-only Bash hook heuristic; not an OS sandbox)";
     case "cli-mode":
       return "cli-mode (dontAsk denies everything not pre-approved)";
     case "driver-rejected-prompts":
-      return "driver-rejected prompts (confines only \u22641.38.7; fail-open from 1.38.8)";
+      return "driver-rejected prompts (no tier pinned by target harness)";
     case "plan-mode-guard":
       return "plan-mode guard (Write/Edit vetoed) + driver-rejected prompts (fail-closed backstop)";
     case "not-enforced":
@@ -1038,7 +1072,7 @@ function copyDispatchReceipt(receipt) {
 function dispatchSummary(receipt, taskId) {
   const persistent = receipt.transport === "persistent";
   const canSteer = ADAPTERS[receipt.agent]?.session?.steer === true;
-  const steeringSupport = receipt.agent === "qoder" ? "follow-up; steering subject to CLI compatibility" : canSteer ? "steer + follow-up" : "follow-up only";
+  const steeringSupport = receipt.agent === "qoder" ? "follow-up; steering subject to CLI compatibility" : receipt.agent === "kimi" ? "follow-up; steering when session advertises _meta.steering.supported" : canSteer ? "steer + follow-up" : "follow-up only";
   const lines = [
     `provider: ${escapeTerminalControls(receipt.provider)}`,
     `transport: ${persistent ? `persistent session (${steeringSupport})` : "one-shot process"}`,
@@ -1773,6 +1807,7 @@ var StdioProcess = class {
   }
 };
 function errorDataDetails(data) {
+  if (typeof data === "string") return data.slice(0, 500);
   if (!data || typeof data !== "object") return "";
   const details = data.details;
   if (typeof details === "string") return details.trim().slice(0, 500);
@@ -1830,8 +1865,8 @@ var JsonRpcConnection = class extends StdioProcess {
   respond(id, result) {
     this.writeLine({ jsonrpc: "2.0", id, result });
   }
-  respondError(id, message) {
-    this.writeLine({ jsonrpc: "2.0", id, error: { code: -32601, message } });
+  respondError(id, message, code = -32601) {
+    this.writeLine({ jsonrpc: "2.0", id, error: { code, message } });
   }
   onProcessExit() {
     for (const [id, entry] of this.pending) {
@@ -1849,7 +1884,7 @@ var JsonRpcConnection = class extends StdioProcess {
     }
     if (!msg || typeof msg !== "object") return;
     if (typeof msg.method === "string") {
-      if (typeof msg.id === "number") {
+      if (typeof msg.id === "number" || typeof msg.id === "string") {
         for (const cb of this.requestCbs) cb(msg);
         return;
       }
@@ -1940,7 +1975,7 @@ var PiRpcDriver = class extends StdioProcess {
     this.turnEndCbs.push(cb);
   }
   buildArgv(input) {
-    const argv = ["--mode", "rpc", "--no-session", "--no-extensions"];
+    const argv = ["--mode", "rpc", "--no-session", ...piExtensionFlags(input)];
     if (input.mode === "readonly") argv.push("--tools", "read,grep,find,ls");
     if (input.model) argv.push("--model", input.model);
     if (input.effort) argv.push("--thinking", input.effort);
@@ -1950,6 +1985,12 @@ var PiRpcDriver = class extends StdioProcess {
     this.spawnProcess(ADAPTERS.pi.bin, this.buildArgv(input), input.cwd);
     const state = await this.command({ type: "get_state" }, 5e3).catch(() => void 0);
     if (state?.success) this.applyState(state.data);
+    if (input.effort && state?.success && typeof state.data?.thinkingLevel === "string" && state.data.thinkingLevel !== input.effort) {
+      this.emitEvent({
+        kind: "warning",
+        text: `pi clamped thinking effort "${input.effort}" to "${state.data.thinkingLevel}" for the resolved model`
+      });
+    }
     if (!this.alive || this.cancelRequested) {
       throw new Error(this.spawnError ?? "pi rpc session closed before the prompt could be sent");
     }
@@ -1995,6 +2036,7 @@ var PiRpcDriver = class extends StdioProcess {
   async cancel() {
     if (!this.alive) return;
     this.cancelRequested = true;
+    await this.command({ type: "clear_queue" }, 5e3).catch(() => void 0);
     await this.command({ type: "abort" }, 5e3).catch(() => void 0);
   }
   markActive() {
@@ -2097,6 +2139,12 @@ var PiRpcDriver = class extends StdioProcess {
       this.compacting = false;
       const aborted = this.cancelRequested || obj.aborted === true || this.lastStopReason === "aborted";
       const failed = !aborted && this.lastStopReason === "error";
+      if (failed) {
+        this.emitEvent({
+          kind: "error",
+          text: (this.lastErrorMessage || "pi assistant response stopped with error").slice(0, 500)
+        });
+      }
       this.settle(
         aborted ? { status: "cancelled" } : failed ? { status: "failed", error: this.lastErrorMessage || "pi assistant response stopped with error" } : { status: "done" }
       );
@@ -2107,8 +2155,13 @@ var PiRpcDriver = class extends StdioProcess {
       }
       return;
     }
+    if (obj.type === "message_end" && obj.message?.role === "assistant" && obj.message?.stopReason === "error") return;
+    if (obj.type === "auto_retry_end" && obj.success === false) return;
     const event = ADAPTERS.pi.parseEvent(line);
-    if (event) for (const cb of this.eventCbs) cb(event);
+    if (event) this.emitEvent(event);
+  }
+  emitEvent(event) {
+    for (const cb of this.eventCbs) cb(event);
   }
 };
 
@@ -2118,14 +2171,17 @@ var CODEX_METHODS = {
   initialize: "initialize",
   initialized: "initialized",
   threadStart: "thread/start",
+  modelList: "model/list",
   turnStart: "turn/start",
   turnSteer: "turn/steer",
   turnInterrupt: "turn/interrupt"
 };
+var MAX_SETTLED_TURN_IDS = 256;
 var CodexAppServerDriver = class extends BaseSessionDriver {
   cwdForwardedToCli = true;
   threadId;
   currentTurnId;
+  settledTurnIds = /* @__PURE__ */ new Set();
   effort;
   agentId = "codex";
   modelSeen;
@@ -2145,15 +2201,16 @@ var CodexAppServerDriver = class extends BaseSessionDriver {
   }
   async start(input) {
     this.effort = input.effort;
-    const sandbox = input.mode === "readonly" ? "read-only" : input.mode === "write" ? "workspace-write" : "danger-full-access";
+    const sandbox = codexSandboxMode(input.mode);
     this.spawnProcess(ADAPTERS[this.agentId].bin, this.buildArgv(), input.cwd);
     this.onNotification((method, params) => this.handleNotification(method, params));
-    this.onRequest((msg) => {
-      this.respondError(msg.id, `unsupported client request: ${msg.method}`);
-    });
+    this.onRequest((msg) => this.handleServerRequest(msg));
     await this.request(
       CODEX_METHODS.initialize,
-      { clientInfo: { name: "pi-external-agent", version: "1.0" } },
+      {
+        clientInfo: { name: "pi-external-agent", version: "1.0" },
+        capabilities: { experimentalApi: true }
+      },
       HANDSHAKE_TIMEOUT_MS
     );
     this.notify(CODEX_METHODS.initialized);
@@ -2170,7 +2227,66 @@ var CodexAppServerDriver = class extends BaseSessionDriver {
     this.threadId = thread?.thread?.id;
     if (!this.threadId) throw new Error(`${this.agentId} app-server returned no thread id`);
     if (typeof thread?.thread?.model === "string" && thread.thread.model) this.modelSeen = thread.thread.model;
+    if (input.effort !== void 0) {
+      const token = codexEffortToken(input.effort);
+      const targetModel = input.model ?? (this.modelSeen || void 0);
+      if (targetModel) await this.assertEffortSupported(targetModel, token);
+    }
     await this.startTurn(input.task);
+  }
+  async assertEffortSupported(model, token) {
+    let cursor;
+    const seenCursors = /* @__PURE__ */ new Set();
+    do {
+      const res = await this.request(
+        CODEX_METHODS.modelList,
+        { limit: 100, ...cursor ? { cursor } : {} },
+        HANDSHAKE_TIMEOUT_MS
+      );
+      const models = Array.isArray(res?.data) ? res.data : [];
+      const found = models.find((m) => m?.model === model || m?.id === model);
+      if (found) {
+        const options = Array.isArray(found.supportedReasoningEfforts) ? found.supportedReasoningEfforts : [];
+        const supported = options.map((o) => typeof o === "string" ? o : o?.reasoningEffort).filter(Boolean);
+        if (!supported.includes(token)) {
+          throw new Error(
+            `codex model "${found.model ?? model}" does not support reasoning effort "${token}" (advertised: ${supported.join(", ") || "none"}). Pass a supported effort or omit effort.`
+          );
+        }
+        return;
+      }
+      const next = res?.nextCursor ?? res?.next_cursor;
+      if (typeof next !== "string" || !next || seenCursors.has(next)) break;
+      seenCursors.add(next);
+      cursor = next;
+    } while (cursor);
+    throw new Error(
+      `codex model/list did not advertise model "${model}"; cannot verify reasoning effort "${token}" before turn/start. Pass a model advertised by model/list or omit effort.`
+    );
+  }
+  handleServerRequest(msg) {
+    switch (msg.method) {
+      case "item/commandExecution/requestApproval":
+      case "item/fileChange/requestApproval":
+        this.respond(msg.id, { decision: "decline" });
+        return;
+      case "execCommandApproval":
+      case "applyPatchApproval":
+        this.respond(msg.id, { decision: { denied: { rejection: "approvals are disabled for this session" } } });
+        return;
+      case "item/permissions/requestApproval":
+        this.respond(msg.id, { permissions: {}, scope: "turn" });
+        return;
+      case "item/tool/requestUserInput":
+        this.respond(msg.id, { answers: {} });
+        return;
+      case "mcpServer/elicitation/request":
+        this.respond(msg.id, { action: "decline" });
+        return;
+      default:
+        this.respondError(msg.id, `unsupported client request: ${msg.method}`, -32601);
+        return;
+    }
   }
   async followUp(message) {
     if (!this.threadId) throw new Error(`no ${this.agentId} thread to continue`);
@@ -2182,19 +2298,18 @@ var CodexAppServerDriver = class extends BaseSessionDriver {
   }
   async sendSteer(message) {
     if (!this.threadId || !this.currentTurnId) return { accepted: false, reason: `no active ${this.agentId} turn to steer` };
+    const turnId = this.currentTurnId;
     try {
       const res = await this.request(
         CODEX_METHODS.turnSteer,
         {
           threadId: this.threadId,
-          expectedTurnId: this.currentTurnId,
+          expectedTurnId: turnId,
           input: [{ type: "text", text: message }]
         },
         COMMAND_TIMEOUT_MS
       );
-      const turnId = res?.turnId;
-      if (turnId) this.currentTurnId = turnId;
-      return { accepted: true, note: `accepted for turn ${turnId ?? this.currentTurnId}` };
+      return { accepted: true, note: `accepted for turn ${this.currentTurnId ?? turnId}` };
     } catch (err) {
       return { accepted: false, reason: err instanceof Error ? err.message : String(err) };
     }
@@ -2207,18 +2322,33 @@ var CodexAppServerDriver = class extends BaseSessionDriver {
       {
         threadId: this.threadId,
         input: [{ type: "text", text }],
-        ...this.effort ? { effort: codexEffortToken(this.effort) } : {}
+        ...this.effort !== void 0 ? { effort: codexEffortToken(this.effort) } : {}
       },
       COMMAND_TIMEOUT_MS
     );
-    if (this.active) this.currentTurnId = res?.turn?.id;
+    const id = res?.turn?.id;
+    if (this.active && (typeof id !== "string" || !this.settledTurnIds.has(id))) this.currentTurnId = id;
+  }
+  rememberSettledTurn(id) {
+    if (!id) return;
+    this.settledTurnIds.add(id);
+    if (this.settledTurnIds.size > MAX_SETTLED_TURN_IDS) {
+      const oldest = this.settledTurnIds.values().next().value;
+      if (oldest !== void 0) this.settledTurnIds.delete(oldest);
+    }
   }
   handleNotification(method, params) {
+    if (params?.threadId && this.threadId && params.threadId !== this.threadId) return;
     switch (method) {
       case "turn/started": {
         const id = params?.turn?.id;
-        if (id) this.currentTurnId = id;
-        this.markActive();
+        if (id && this.settledTurnIds.has(id)) return;
+        if (this.active) {
+          if (id) this.currentTurnId = id;
+        } else if (!id || !this.currentTurnId) {
+          this.currentTurnId = id ?? this.currentTurnId;
+          this.markActive();
+        }
         return;
       }
       case "thread/started": {
@@ -2235,14 +2365,24 @@ var CodexAppServerDriver = class extends BaseSessionDriver {
         return;
       }
       case "turn/completed": {
-        const status = params?.turn?.status;
+        const turn = params?.turn;
+        const id = turn?.id;
+        const status = turn?.status;
+        if (id && this.settledTurnIds.has(id)) return;
+        if (status === "inProgress") return;
+        if (id && this.currentTurnId && id !== this.currentTurnId) return;
+        this.rememberSettledTurn(id);
         this.currentTurnId = void 0;
-        if (status === "interrupted") {
-          this.settle({ status: "cancelled", error: params?.turn?.error?.message });
-        } else if (status === "failed") {
-          this.settle({ status: "failed", error: params?.turn?.error?.message ?? `${this.agentId} turn failed` });
-        } else {
+        if (status === "completed") {
           this.settle({ status: "done" });
+        } else if (status === "interrupted") {
+          this.settle({ status: "cancelled", error: turn?.error?.message });
+        } else if (status === "failed") {
+          const message = turn?.error?.message ?? `${this.agentId} turn failed`;
+          const details = typeof turn?.error?.additionalDetails === "string" ? turn.error.additionalDetails.trim() : "";
+          this.settle({ status: "failed", error: details ? `${message} \u2014 ${details}` : message });
+        } else {
+          this.settle({ status: "failed", error: `codex turn ended with unrecognized status ${JSON.stringify(status)}` });
         }
         return;
       }
@@ -2251,7 +2391,15 @@ var CodexAppServerDriver = class extends BaseSessionDriver {
         return;
       case "error": {
         const message = params?.error?.message ?? params?.message;
-        this.emit(message ? { kind: "error", text: String(message).slice(0, 500) } : null);
+        this.emit(message ? { kind: params?.willRetry === true ? "warning" : "error", text: String(message).slice(0, 500) } : null);
+        return;
+      }
+      case "warning":
+      case "configWarning": {
+        const text = params?.message ?? params?.summary ?? params?.warning?.message ?? params?.text;
+        if (!text) return;
+        const details = typeof params?.details === "string" && params.details ? ` \u2014 ${params.details}` : "";
+        this.emit({ kind: "warning", text: `${String(text)}${details}`.slice(0, 500) });
         return;
       }
       default:
@@ -2263,16 +2411,26 @@ function codexItemEvent(item) {
   if (!item) return null;
   switch (item.type) {
     case "agentMessage":
-      return { kind: "message", text: String(item.text ?? "") };
-    case "reasoning":
-      return { kind: "reasoning", text: String(item.text ?? "").slice(0, MAX_THOUGHT_CHARS) };
+      return typeof item.text === "string" && item.text ? { kind: "message", text: item.text } : null;
+    case "reasoning": {
+      const parts = [];
+      if (Array.isArray(item.summary)) parts.push(...item.summary.filter((s) => typeof s === "string" && s));
+      if (Array.isArray(item.content)) parts.push(...item.content.filter((s) => typeof s === "string" && s));
+      const text = parts.join("\n");
+      return text ? { kind: "reasoning", text: text.slice(0, MAX_THOUGHT_CHARS) } : null;
+    }
     case "commandExecution":
       return { kind: "tool", text: `$ ${String(item.command ?? "")}`.trim().slice(0, 200) };
-    case "fileChange":
-    case "patchApply":
-      return { kind: "tool", text: `edit ${String(item.path ?? "")}`.trim().slice(0, 200) };
-    case "error":
-      return { kind: "warning", text: String(item.message ?? "").slice(0, 500) };
+    case "fileChange": {
+      const paths = Array.isArray(item.changes) ? item.changes.map((c) => c?.path).filter(Boolean).join(", ") : "";
+      return { kind: "tool", text: `edit ${paths}`.trim().slice(0, 200) };
+    }
+    case "mcpToolCall":
+      return { kind: "tool", text: `mcp ${[item.server, item.tool].filter(Boolean).join("/")}`.slice(0, 200) };
+    case "webSearch":
+      return { kind: "tool", text: `webSearch ${String(item.query ?? "")}`.trim().slice(0, 200) };
+    case "collabAgentToolCall":
+      return { kind: "tool", text: `collab ${String(item.tool ?? item.prompt ?? "")}`.trim().slice(0, 200) };
     default:
       return null;
   }
@@ -2287,16 +2445,27 @@ var ACP_METHODS = {
   sessionPrompt: "session/prompt",
   sessionCancel: "session/cancel",
   sessionSetConfigOption: "session/set_config_option",
+  sessionSteer: "session/steer",
   requestPermission: "session/request_permission"
 };
 function extractMetaError(meta) {
   if (!meta || typeof meta !== "object") return void 0;
   const record = meta;
   const raw = record["codebuddy.ai/errorMessage"] ?? record.errorMessage ?? record.error;
+  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+    const inner = raw.message;
+    return typeof inner === "string" && inner.trim() ? inner.slice(0, 500) : void 0;
+  }
   if (typeof raw !== "string" || !raw.trim()) return void 0;
   try {
     const inner = JSON.parse(raw);
-    if (typeof inner.message === "string" && inner.message.trim()) return inner.message.slice(0, 500);
+    if (inner && typeof inner === "object" && !Array.isArray(inner)) {
+      const message = inner.message;
+      if (typeof message === "string" && message.trim()) return message.slice(0, 500);
+      return void 0;
+    }
+    if (typeof inner === "string" && inner.trim()) return inner.slice(0, 500);
+    return raw.slice(0, 500);
   } catch {
   }
   return raw.slice(0, 500);
@@ -2325,6 +2494,7 @@ var AcpDriver = class extends BaseSessionDriver {
   cwdForwardedToCli = true;
   sessionId;
   steerMethod;
+  initResult;
   activePromptId;
   messageBuffer = "";
   thoughtBuffer = "";
@@ -2370,11 +2540,16 @@ var AcpDriver = class extends BaseSessionDriver {
       ACP_METHODS.initialize,
       {
         protocolVersion: 1,
-        clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
+        clientCapabilities: {
+          fs: { readTextFile: false, writeTextFile: false },
+          terminal: false,
+          ...this.dialect.sessionNotices ? { session: { notices: {} } } : {}
+        },
         clientInfo: { name: "pi-external-agent", version: "1.0" }
       },
       HANDSHAKE_TIMEOUT_MS
     );
+    this.initResult = init;
     const meta = init?.agentCapabilities?._meta;
     if (meta && typeof meta === "object") {
       for (const value of Object.values(meta)) {
@@ -2454,8 +2629,41 @@ var AcpDriver = class extends BaseSessionDriver {
     if (!this.sessionId || !this.alive) return;
     this.notify(ACP_METHODS.sessionCancel, { sessionId: this.sessionId });
   }
+  get steerUnavailableReason() {
+    if (!this.dialect.steerExtension) return void 0;
+    return this.dialect.steerExtension.isSupported(this.initResult) ? void 0 : this.dialect.steerExtension.unsupportedReason;
+  }
+  async steer(message) {
+    if (this.steerUnavailableReason) return { accepted: false, reason: this.steerUnavailableReason };
+    return super.steer(message);
+  }
   async sendSteer(message) {
     if (!this.sessionId) return { accepted: false, reason: `no ${this.dialect.id} session` };
+    if (this.dialect.steerExtension) {
+      if (!this.active) return { accepted: false, reason: "no turn is currently running" };
+      try {
+        const res = await this.request(
+          this.dialect.steerExtension.method,
+          { sessionId: this.sessionId, prompt: [{ type: "text", text: message }] },
+          COMMAND_TIMEOUT_MS
+        );
+        return this.dialect.steerExtension.parseResponse(res);
+      } catch (err) {
+        return { accepted: false, reason: err instanceof Error ? err.message : String(err) };
+      }
+    }
+    if (this.dialect.steerRpc) {
+      try {
+        const res = await this.request(
+          this.dialect.steerRpc.method,
+          { sessionId: this.sessionId, ...this.dialect.steerRpc.buildParams(message) },
+          COMMAND_TIMEOUT_MS
+        );
+        return this.dialect.steerRpc.parseResponse(res, message);
+      } catch (err) {
+        return { accepted: false, reason: err instanceof Error ? err.message : String(err) };
+      }
+    }
     if (this.steerMethod) {
       try {
         const res = await this.request(this.steerMethod, { sessionId: this.sessionId, prompt: [{ type: "text", text: message }] }, COMMAND_TIMEOUT_MS);
@@ -2496,24 +2704,41 @@ var AcpDriver = class extends BaseSessionDriver {
     }).catch((err) => {
       if (id !== this.activePromptId) return;
       this.activePromptId = void 0;
+      this.flushTurnBuffers();
       this.settle({ status: "failed", error: err.message });
     });
   }
-  finishTurn(stopReason, meta) {
+  flushTurnBuffers() {
     if (this.messageBuffer.trim()) this.emit({ kind: "message", text: this.messageBuffer.trim() });
     if (this.thoughtBuffer.trim()) {
       this.emit({ kind: "reasoning", text: this.thoughtBuffer.trim().slice(0, MAX_THOUGHT_CHARS) });
     }
     this.resetTurnBuffers();
+  }
+  finishTurn(stopReason, meta) {
+    this.flushTurnBuffers();
+    const metaRecord = meta && typeof meta === "object" ? meta : void 0;
+    const metaDetail = extractMetaError(meta);
     if (stopReason === "cancelled") {
-      this.settle({ status: "cancelled" });
+      if (metaDetail && metaDetail.startsWith("Permission denied for tool")) {
+        this.emit({ kind: "error", text: metaDetail });
+        this.settle({ status: "failed", error: metaDetail });
+      } else {
+        this.settle(metaDetail ? { status: "cancelled", error: metaDetail } : { status: "cancelled" });
+      }
       return;
     }
-    if (stopReason === "refusal") {
-      const detail = extractMetaError(meta) ?? "agent refused (no detail)";
-      this.emit({ kind: "error", text: detail });
-      this.settle({ status: "failed", error: detail });
-      return;
+    if (stopReason === "refusal" || stopReason === "end_turn" && metaDetail) {
+      const providerRefusal = metaRecord?.["codebuddy.ai/providerRefusal"] === true ? `provider refusal (finishReason=${String(metaRecord["codebuddy.ai/finishReason"] ?? "unknown")})` : void 0;
+      const detail = metaDetail ?? providerRefusal ?? (stopReason === "refusal" ? "agent refused (no detail)" : void 0);
+      if (detail) {
+        this.emit({ kind: "error", text: detail });
+        this.settle({ status: "failed", error: detail });
+        return;
+      }
+    }
+    if (stopReason === "max_tokens" || stopReason === "max_turn_requests") {
+      this.emit({ kind: "warning", text: `turn stopped at ${stopReason}; final answer may be truncated` });
     }
     this.settle({ status: "done" });
   }
@@ -2528,9 +2753,12 @@ var AcpDriver = class extends BaseSessionDriver {
       return;
     }
     const options = Array.isArray(msg.params?.options) ? msg.params.options : [];
+    const hasId = (o) => Boolean(o && typeof o.optionId === "string" && o.optionId.length > 0);
     if (this.autoPermission === "reject") {
-      const reject = options.find(
-        (o) => (o?.kind === "reject_once" || o?.kind === "reject_always") && typeof o?.optionId === "string" && o.optionId.length > 0
+      const reject = options.find((o) => hasId(o) && o.optionId === "reject") ?? options.find(
+        (o) => hasId(o) && (o.kind === "reject_once" || o.kind === "reject_always") && o.optionId !== "reject_and_exit_plan"
+      ) ?? options.find(
+        (o) => hasId(o) && typeof o.kind === "string" && o.kind.startsWith("reject") && o.optionId !== "reject_and_exit_plan"
       );
       if (reject) {
         this.respond(msg.id, { outcome: { outcome: "selected", optionId: reject.optionId } });
@@ -2539,7 +2767,7 @@ var AcpDriver = class extends BaseSessionDriver {
       this.respond(msg.id, { outcome: { outcome: "cancelled" } });
       return;
     }
-    const chosen = options.find((o) => typeof o?.kind === "string" && o.kind.startsWith("allow")) ?? options.find((o) => typeof o?.optionId === "string" && o.optionId.toLowerCase().includes("allow")) ?? options[0];
+    const chosen = options.find((o) => hasId(o) && o.kind === "allow_once") ?? options.find((o) => hasId(o) && o.optionId === "allow") ?? options.find((o) => hasId(o) && typeof o.kind === "string" && o.kind.startsWith("allow")) ?? options.find((o) => hasId(o) && o.optionId.toLowerCase().includes("allow") && o.optionId !== "allow_always") ?? options.find((o) => hasId(o) && o.optionId.toLowerCase().includes("allow")) ?? options[0];
     if (!chosen) {
       this.respondError(msg.id, "no permission option available");
       return;
@@ -2554,6 +2782,11 @@ var AcpDriver = class extends BaseSessionDriver {
       case "agent_message_chunk": {
         const content = update.content;
         if (content?.type === "text" && typeof content.text === "string") this.messageBuffer += content.text;
+        return;
+      }
+      case "notice": {
+        const text = [update.title, update.description].filter((s) => typeof s === "string" && s.length > 0).join(": ").slice(0, 300) || "session notice";
+        this.emit({ kind: "warning", text });
         return;
       }
       case "agent_thought_chunk": {
@@ -2618,6 +2851,11 @@ function contextWindowFromModelUsage(obj, model) {
   const raw = record?.contextWindow ?? record?.context_window;
   return typeof raw === "number" && raw > 0 ? raw : void 0;
 }
+var CLAUDE_PERMISSION_MODES = {
+  readonly: "dontAsk",
+  write: "acceptEdits",
+  yolo: "bypassPermissions"
+};
 var ClaudeStreamJsonDriver = class extends StdioProcess {
   cwdForwardedToCli = false;
   stdinFormat = "stream-json";
@@ -2625,19 +2863,27 @@ var ClaudeStreamJsonDriver = class extends StdioProcess {
   turnEndCbs = [];
   controlWaiters = /* @__PURE__ */ new Map();
   steers = /* @__PURE__ */ new Set();
+  cliCapabilities = /* @__PURE__ */ new Set();
   active = false;
   cancelRequested = false;
   turnStarted = false;
   bootFailure;
   truncated = false;
   initVersion;
+  initRequestId;
   modelSeen;
   contextWindowSeen;
+  lastContextTokens;
+  lastUsageMessageId;
+  lastCostTotal = 0;
   get currentModel() {
     return this.modelSeen;
   }
   get contextWindow() {
     return this.contextWindowSeen;
+  }
+  get contextTokens() {
+    return this.lastContextTokens;
   }
   mode = "yolo";
   initResolve;
@@ -2653,32 +2899,44 @@ var ClaudeStreamJsonDriver = class extends StdioProcess {
     this.turnEndCbs.push(cb);
   }
   buildArgv(input) {
-    const argv = ["-p", "--output-format", "stream-json", "--input-format", "stream-json"];
-    const permissionMode = input.mode === "readonly" ? "dontAsk" : input.mode === "write" ? "acceptEdits" : "bypassPermissions";
-    argv.push("--permission-mode", permissionMode);
+    if (!Object.hasOwn(CLAUDE_PERMISSION_MODES, input.mode)) {
+      throw new Error(`claude stream-json: unsupported permission mode ${String(input.mode)}`);
+    }
+    if (input.effort !== void 0 && !(ADAPTERS.claude.supportedEfforts ?? []).includes(input.effort)) {
+      throw new Error(`claude stream-json: unsupported effort ${String(input.effort)}`);
+    }
+    const argv = [
+      "-p",
+      "--output-format",
+      "stream-json",
+      "--verbose",
+      "--input-format",
+      "stream-json",
+      "--permission-mode",
+      CLAUDE_PERMISSION_MODES[input.mode],
+      "--permission-prompts",
+      "host"
+    ];
     if (input.model) argv.push("--model", input.model);
-    if (input.effort) argv.push("--effort", input.effort);
+    if (input.effort !== void 0) argv.push("--effort", input.effort);
     return argv;
   }
   async start(input) {
+    const argv = this.buildArgv(input);
     this.mode = input.mode;
+    this.bootFailure = void 0;
+    this.lastCostTotal = 0;
+    this.lastContextTokens = void 0;
+    this.lastUsageMessageId = void 0;
+    this.cliCapabilities.clear();
+    this.steers.clear();
     const ready = this.awaitInit();
-    this.spawnProcess(ADAPTERS.claude.bin, this.buildArgv(input), input.cwd);
-    void this.controlRequest(
-      {
-        type: "initialize",
-        subtype: "initialize"
-      },
-      HANDSHAKE_TIMEOUT_MS
-    ).then((response) => {
-      if (response?.subtype === "error") {
-        if (this.initResolve) this.failBoot(`claude rejected the initialize request: ${String(response.error ?? "unknown error")}`);
-        return;
-      }
-      this.initResolve?.();
-    }).catch(() => void 0);
+    this.spawnProcess(ADAPTERS.claude.bin, argv, input.cwd);
+    const initId = `c${++this.controlSeq}`;
+    this.initRequestId = initId;
+    this.writeLine({ type: "control_request", request_id: initId, request: { subtype: "initialize" } });
     await ready;
-    if (this.bootFailure) throw new Error(`claude failed before the first turn: ${this.bootFailure}`);
+    if (this.bootFailure) throw new Error(this.bootFailure);
     if (!this.alive) throw new Error(this.spawnError ?? "the claude session exited before the first turn");
     if (this.cancelRequested) return;
     this.turnStarted = true;
@@ -2703,7 +2961,7 @@ var ClaudeStreamJsonDriver = class extends StdioProcess {
         reject(err);
       };
       timer = setTimeout(() => {
-        this.initReject?.(new Error(`claude: no system/init handshake within ${Math.round(HANDSHAKE_TIMEOUT_MS / 1e3)}s`));
+        this.failBoot(`claude: initialize handshake timed out after ${HANDSHAKE_TIMEOUT_MS}ms`);
       }, HANDSHAKE_TIMEOUT_MS);
       timer.unref?.();
     });
@@ -2727,7 +2985,30 @@ var ClaudeStreamJsonDriver = class extends StdioProcess {
   async cancel() {
     if (!this.alive) return;
     this.cancelRequested = true;
-    await this.controlRequest({ type: "interrupt", subtype: "interrupt" }, 5e3).catch(() => void 0);
+    try {
+      const response = await this.controlRequest({ subtype: "interrupt", cancel_queued: true }, 5e3);
+      if (response?.subtype === "error") {
+        this.emit({ kind: "warning", text: `claude interrupt request failed: ${String(response.error ?? "unknown error")}` });
+        return;
+      }
+      const payload = response?.response;
+      if (payload && typeof payload === "object") {
+        if (Array.isArray(payload.cancelled)) {
+          for (const id of payload.cancelled) if (typeof id === "string") this.steers.delete(id);
+        }
+        if (Array.isArray(payload.still_queued) && payload.still_queued.length > 0) {
+          this.emit({
+            kind: "warning",
+            text: `claude interrupt left ${payload.still_queued.length} message(s) still-queued`
+          });
+        }
+      }
+    } catch (err) {
+      this.emit({
+        kind: "warning",
+        text: `claude interrupt request failed or timed out: ${err instanceof Error ? err.message : String(err)}`
+      });
+    }
   }
   onProcessExit() {
     for (const [id, waiter] of this.controlWaiters) {
@@ -2737,7 +3018,7 @@ var ClaudeStreamJsonDriver = class extends StdioProcess {
     }
     const stderrDetail = this.stderr.trim().split("\n").map((line) => line.trim()).find(Boolean);
     const message = this.spawnError ?? `the claude session exited before the handshake or the turn ended${stderrDetail ? `: ${stderrDetail.slice(0, 300)}` : ""}`;
-    this.initReject?.(new Error(message));
+    if (this.initResolve !== void 0) this.failBoot(message);
     this.settle({ status: "failed", error: message });
   }
   handleLine(line) {
@@ -2750,7 +3031,10 @@ var ClaudeStreamJsonDriver = class extends StdioProcess {
     if (!obj || typeof obj !== "object") return;
     if (obj.type === "system" && obj.subtype === "init") {
       if (typeof obj.model === "string" && obj.model && obj.model !== QODER_SYNTHETIC_MODEL) this.modelSeen = obj.model;
-      this.initResolve?.();
+      if (typeof obj.claude_code_version === "string" && obj.claude_code_version) this.initVersion = obj.claude_code_version;
+      if (Array.isArray(obj.capabilities)) {
+        for (const cap of obj.capabilities) if (typeof cap === "string") this.cliCapabilities.add(cap);
+      }
       return;
     }
     if (obj.type === "assistant" && obj.parent_tool_use_id == null) {
@@ -2759,12 +3043,41 @@ var ClaudeStreamJsonDriver = class extends StdioProcess {
       }
       if (obj.aborted === true) this.truncated = true;
       else if (Array.isArray(obj.message?.content)) this.truncated = false;
+      const usage = obj.message?.usage;
+      if (usage && typeof usage === "object") {
+        const messageId = typeof obj.message?.id === "string" ? obj.message.id : void 0;
+        if (messageId === void 0 || messageId !== this.lastUsageMessageId) {
+          if (messageId !== void 0) this.lastUsageMessageId = messageId;
+          const tokens = (typeof usage.input_tokens === "number" ? usage.input_tokens : 0) + (typeof usage.cache_read_input_tokens === "number" ? usage.cache_read_input_tokens : 0) + (typeof usage.cache_creation_input_tokens === "number" ? usage.cache_creation_input_tokens : 0);
+          this.lastContextTokens = tokens;
+        }
+      }
     }
     if (obj.type === "control_request") {
       this.handleControlRequest(obj);
       return;
     }
+    if (obj.type === "control_cancel_request") return;
+    if (obj.type === "command_lifecycle") {
+      this.handleCommandLifecycle(obj);
+      return;
+    }
     if (obj.type === "control_response") {
+      if (this.initResolve !== void 0) {
+        const response = obj.response;
+        if (this.initRequestId !== void 0 && response?.request_id !== this.initRequestId) {
+          this.handleControlResponse(obj);
+          return;
+        }
+        if (response?.subtype === "success") {
+          if (typeof response.response?.claude_code_version === "string") this.initVersion = response.response.claude_code_version;
+          this.initResolve();
+        } else {
+          const detail = typeof response?.error === "string" && response.error ? response.error : JSON.stringify(response ?? {});
+          this.failBoot(`claude rejected the initialize request: ${detail}`);
+        }
+        return;
+      }
       this.handleControlResponse(obj);
       return;
     }
@@ -2775,17 +3088,41 @@ var ClaudeStreamJsonDriver = class extends StdioProcess {
     const event = ADAPTERS.claude.parseEvent(line);
     if (event) this.emit(event);
   }
+  handleCommandLifecycle(obj) {
+    const uuid = obj.command_uuid;
+    if (typeof uuid !== "string" || !this.steers.has(uuid)) return;
+    if (obj.state === "completed") {
+      this.steers.delete(uuid);
+    } else if (obj.state === "cancelled" || obj.state === "discarded") {
+      this.steers.delete(uuid);
+      this.emit({ kind: "warning", text: `claude ${obj.state} the steer ${uuid}` });
+    }
+  }
   isTerminalResult(obj) {
-    if (obj.subtype === "success") return typeof obj.result === "string";
-    return obj.subtype === "error_during_execution" || obj.subtype === "error_max_turns" || obj.subtype === "error_max_budget_usd";
+    if (obj.subtype === "success") return true;
+    return obj.subtype === "error_during_execution" || obj.subtype === "error_max_turns" || obj.subtype === "error_max_budget_usd" || obj.subtype === "error_max_structured_output_retries";
   }
   handleResult(line, obj) {
     if (!this.isTerminalResult(obj)) return;
     this.contextWindowSeen = contextWindowFromModelUsage(obj, this.modelSeen) ?? this.contextWindowSeen;
-    const event = ADAPTERS.claude.parseEvent(line);
-    const failed = event?.kind === "error";
+    const confirmed = Array.isArray(obj.user_message_uuids) ? obj.user_message_uuids : typeof obj.user_message_uuid === "string" ? [obj.user_message_uuid] : [];
+    for (const id of confirmed) if (typeof id === "string") this.steers.delete(id);
+    const malformedSuccess = obj.subtype === "success" && typeof obj.result !== "string";
+    const event = malformedSuccess ? null : ADAPTERS.claude.parseEvent(line);
+    const failed = malformedSuccess || event?.kind === "error";
+    const failureMessage = malformedSuccess ? "claude reported a success result without string result text" : event?.text ?? "claude reported a failed result";
+    if (event && typeof event.costUsd === "number") {
+      const total = event.costUsd;
+      const delta = total - this.lastCostTotal;
+      if (delta > 0) {
+        event.costUsd = delta;
+        this.lastCostTotal = total;
+      } else {
+        delete event.costUsd;
+      }
+    }
     if (!this.active) {
-      if (!this.turnStarted && failed) this.failBoot(event?.text ?? "claude reported a failed result before the first turn");
+      if (!this.turnStarted && failed) this.failBoot(failureMessage);
       return;
     }
     const cancelled = this.cancelRequested;
@@ -2795,7 +3132,7 @@ var ClaudeStreamJsonDriver = class extends StdioProcess {
       return;
     }
     if (failed) {
-      this.settle({ status: "failed", error: event?.text ?? "claude reported a failed result" });
+      this.settle({ status: "failed", error: failureMessage });
       return;
     }
     if (this.truncated) {
@@ -2805,8 +3142,11 @@ var ClaudeStreamJsonDriver = class extends StdioProcess {
     this.settle({ status: "done" });
   }
   failBoot(detail) {
+    if (this.bootFailure) return;
     this.bootFailure = detail;
     this.initReject?.(new Error(detail));
+    this.initResolve = void 0;
+    this.initReject = void 0;
   }
   emit(event) {
     for (const cb of this.eventCbs) cb(event);
@@ -2871,7 +3211,7 @@ var ClaudeStreamJsonDriver = class extends StdioProcess {
       return;
     }
     if (subtype === "can_use_tool") {
-      const response = this.mode === "readonly" ? {
+      const response = this.mode !== "write" && this.mode !== "yolo" ? {
         behavior: "deny",
         message: `${this.mode} mode does not auto-allow this tool, and pi-external-agent exposes no permission prompt channel.`,
         ...typeof request.tool_use_id === "string" ? { toolUseID: request.tool_use_id } : {}
@@ -2881,6 +3221,20 @@ var ClaudeStreamJsonDriver = class extends StdioProcess {
         ...typeof request.tool_use_id === "string" ? { toolUseID: request.tool_use_id } : {}
       };
       this.writeLine({ type: "control_response", response: { subtype: "success", request_id: requestId, response } });
+      return;
+    }
+    if (subtype === "elicitation") {
+      this.writeLine({
+        type: "control_response",
+        response: { subtype: "success", request_id: requestId, response: { action: "decline" } }
+      });
+      return;
+    }
+    if (subtype === "request_user_dialog") {
+      this.emit({
+        kind: "warning",
+        text: `claude sent undeclared request_user_dialog ${String(request.dialog_kind ?? "unknown")}; left unanswered`
+      });
       return;
     }
     this.writeLine({
@@ -2903,9 +3257,9 @@ var ClaudeStreamJsonDriver = class extends StdioProcess {
 var QODER_INIT_TIMEOUT_MS = 12e4;
 var QODER_CANCEL_TIMEOUT_MS = 5e3;
 var QODER_SYNTHETIC_MODEL = "<synthetic>";
-var QODER_STEER_BASELINE = "1.1.49";
-var QODER_STEER_BASELINE_PARTS = [1, 1, 49];
-var QODER_STEER_REFUSAL = "Mid-run steering is refused rather than sent, because this CLI generation may not honour the shouldQuery contract a steer relies on. The baseline is the release our documented SDK pairing targets, not a vendor-stated minimum. Follow-up, status and stop still work; install a newer qodercli and dispatch a new task to steer.";
+var QODER_STEER_BASELINE = "1.2.6";
+var QODER_STEER_BASELINE_PARTS = [1, 2, 6];
+var QODER_STEER_REFUSAL = "Mid-run steering over -p --input-format stream-json needs qodercli's concurrent stream-input pump (verified in 1.2.6 and 1.2.7); older 1.2.x builds ignore control/non-user stdin lines until the active turn ends. The baseline is our verified channel minimum, not a vendor-stated minimum. Follow-up, status and stop still work; install a newer qodercli and dispatch a new task to steer.";
 function qoderStableVersion(value) {
   if (typeof value !== "string") return void 0;
   const match = value.trim().match(/^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/);
@@ -2927,32 +3281,45 @@ function qoderApiErrorText(record) {
   const wrapped = text.match(/^\[API Error:\s*([\s\S]*)\]$/);
   return (wrapped?.[1] ?? text).trim() || void 0;
 }
+var QODER_WIRE_PERMISSION_MODE = {
+  readonly: "dontAsk",
+  write: "acceptEdits",
+  yolo: "bypassPermissions"
+};
+var QODER_PUBLIC_EFFORTS = /* @__PURE__ */ new Set(["off", "low", "medium", "high", "xhigh", "max"]);
+var QODER_ERROR_SUBTYPES = /* @__PURE__ */ new Set([
+  "error_during_execution",
+  "error_max_turns",
+  "error_max_budget_usd",
+  "error_max_structured_output_retries"
+]);
 var QoderStreamJsonDriver = class extends StdioProcess {
   cwdForwardedToCli = false;
   stdinFormat = "stream-json";
   eventCbs = [];
   turnEndCbs = [];
   controlWaiters = /* @__PURE__ */ new Map();
-  steers = /* @__PURE__ */ new Set();
+  steers = /* @__PURE__ */ new Map();
   active = false;
   cancelRequested = false;
   turnStarted = false;
+  booting = false;
   bootFailure;
   truncated = false;
   initVersion;
   modelSeen;
   contextWindowSeen;
+  mode = "yolo";
+  expectedPermissionMode = QODER_WIRE_PERMISSION_MODE.yolo;
+  initResolve;
+  initReject;
+  controlSeq = 0;
   get currentModel() {
     return this.modelSeen;
   }
   get contextWindow() {
     return this.contextWindowSeen;
   }
-  initializeVersion;
-  mode = "yolo";
-  initResolve;
-  initReject;
-  controlSeq = 0;
   get steerUnavailableReason() {
     return this.steerBlock();
   }
@@ -2965,39 +3332,50 @@ var QoderStreamJsonDriver = class extends StdioProcess {
   buildArgv(input) {
     const argv = ["-p", "--output-format", "stream-json", "--input-format", "stream-json", ...qoderPermissionArgs(input.mode)];
     if (input.model) argv.push("--model", input.model);
-    if (input.effort) argv.push("--reasoning-effort", input.effort);
+    if (input.effort) {
+      if (!QODER_PUBLIC_EFFORTS.has(input.effort)) {
+        throw new Error(`qoder does not support reasoning effort "${input.effort}" (supported: off, low, medium, high, xhigh, max)`);
+      }
+      argv.push("--reasoning-effort", qoderEffortArg(input.effort));
+    }
     return argv;
   }
   async start(input) {
     this.mode = input.mode;
+    this.expectedPermissionMode = QODER_WIRE_PERMISSION_MODE[input.mode];
+    const argv = this.buildArgv(input);
     const ready = this.awaitInit();
-    this.spawnProcess(ADAPTERS.qoder.bin, this.buildArgv(input), input.cwd);
-    void this.controlRequest(
-      {
-        type: "initialize",
-        subtype: "initialize",
-        modelPolicyProvider: false,
-        supportsCatalogReadyInitialize: false,
-        supportsAvailableModelsUpdate: false,
-        supportsCommandsChanged: false
-      },
-      QODER_INIT_TIMEOUT_MS
-    ).then((response) => {
-      if (response?.subtype === "error") {
-        if (this.initResolve) this.failBoot(`qoder rejected the initialize request: ${String(response.error ?? "unknown error")}`);
-        return;
-      }
-      const announced = response?.response?.qodercli_version;
-      if (typeof announced === "string") this.initializeVersion = announced;
-      this.initResolve?.();
-    }).catch(() => void 0);
-    await ready;
-    if (this.bootFailure) throw new Error(`qoder failed before the first turn: ${this.bootFailure}`);
-    if (!this.alive) throw new Error(this.spawnError ?? "the qoder session exited before the first turn");
-    if (this.cancelRequested) return;
+    this.booting = true;
+    this.spawnProcess(ADAPTERS.qoder.bin, argv, input.cwd);
     this.turnStarted = true;
     this.markActive();
     this.sendUserMessage(input.task);
+    try {
+      await ready;
+    } catch (error) {
+      this.booting = false;
+      if (this.cancelRequested) {
+        this.active = false;
+        this.kill();
+        return;
+      }
+      this.kill();
+      throw error instanceof Error ? error : new Error(String(error));
+    }
+    this.booting = false;
+    if (this.bootFailure) {
+      this.active = false;
+      this.kill();
+      throw new Error(`qoder failed before the first turn: ${this.bootFailure}`);
+    }
+    if (!this.alive) {
+      this.active = false;
+      throw new Error(this.spawnError ?? "the qoder session exited before the first turn completed session init");
+    }
+    if (this.cancelRequested) {
+      this.active = false;
+      this.kill();
+    }
   }
   awaitInit() {
     let timer;
@@ -3017,7 +3395,7 @@ var QoderStreamJsonDriver = class extends StdioProcess {
         reject(err);
       };
       timer = setTimeout(() => {
-        this.initReject?.(new Error(`qoder: no system/init handshake within ${Math.round(QODER_INIT_TIMEOUT_MS / 1e3)}s`));
+        this.initReject?.(new Error(`qoder: no system/init record within ${Math.round(QODER_INIT_TIMEOUT_MS / 1e3)}s of first user message`));
       }, QODER_INIT_TIMEOUT_MS);
       timer.unref?.();
     });
@@ -3025,6 +3403,7 @@ var QoderStreamJsonDriver = class extends StdioProcess {
   async followUp(message) {
     if (!this.alive) throw new Error("the qoder session process is gone");
     if (this.active) throw new Error("a turn is still running; use external_agent_steer instead");
+    this.cancelUnstartedSteers();
     this.cancelRequested = false;
     this.markActive();
     this.sendUserMessage(message);
@@ -3034,16 +3413,17 @@ var QoderStreamJsonDriver = class extends StdioProcess {
     if (!this.alive) return { accepted: false, reason: "the qoder session process is gone" };
     const blocked = this.steerBlock();
     if (blocked) return { accepted: false, reason: `${blocked}. ${QODER_STEER_REFUSAL}` };
-    this.steers.add(this.sendUserMessage(message, { priority: "next", shouldQuery: false }));
+    const uuid = this.sendUserMessage(message, { priority: "next", shouldQuery: false });
+    this.steers.set(uuid, { started: false });
     return {
       accepted: true,
-      note: "sent with priority next and shouldQuery false: queued for the next step boundary of the active turn, not confirmed applied. It never interrupts and never starts a turn of its own, so guidance that misses this turn stays as context for the next user message."
+      note: "sent with priority next: eligible for injection at the next model step boundary of the active turn, not confirmed applied. It never interrupts with priority now. Guidance arriving after the turn's last queue drain is cancelled via cancel_async_message at turn end where supported."
     };
   }
   steerBlock() {
-    const announced = this.initializeVersion ?? this.initVersion;
+    const announced = this.initVersion;
     if (announced === void 0) {
-      return `qoder announced no qodercli_version in its system/init record or initialize response, so the ${QODER_STEER_BASELINE} steering baseline cannot be confirmed`;
+      return `qoder announced no qodercli_version in its system/init record, so the ${QODER_STEER_BASELINE} steering baseline cannot be confirmed`;
     }
     const parts = qoderStableVersion(announced);
     if (!parts) {
@@ -3055,7 +3435,17 @@ var QoderStreamJsonDriver = class extends StdioProcess {
   async cancel() {
     if (!this.alive) return;
     this.cancelRequested = true;
-    await this.controlRequest({ type: "interrupt", subtype: "interrupt" }, QODER_CANCEL_TIMEOUT_MS, "interrupt").catch(() => void 0);
+    const beforeInit = this.booting;
+    await this.controlRequest(
+      { type: "interrupt", subtype: "interrupt", cancel_queued: true },
+      QODER_CANCEL_TIMEOUT_MS,
+      "interrupt"
+    ).catch(() => void 0);
+    if (beforeInit || this.booting) {
+      this.active = false;
+      this.initReject?.(new Error("qoder start cancelled before session init"));
+      this.kill();
+    }
   }
   onProcessExit() {
     for (const [id, waiter] of this.controlWaiters) {
@@ -3079,6 +3469,19 @@ var QoderStreamJsonDriver = class extends StdioProcess {
     if (obj.type === "system" && obj.subtype === "init") {
       if (typeof obj.qodercli_version === "string") this.initVersion = obj.qodercli_version;
       if (typeof obj.model === "string" && obj.model && obj.model !== QODER_SYNTHETIC_MODEL) this.modelSeen = obj.model;
+      if (obj.permissionMode !== this.expectedPermissionMode) {
+        const detail = `qoder session init reported permissionMode ${JSON.stringify(obj.permissionMode)}, expected ${JSON.stringify(this.expectedPermissionMode)} for ${this.mode} mode (refusing to run under a fallback permission mode)`;
+        if (this.booting) {
+          this.failBoot(detail);
+          this.active = false;
+          this.kill();
+        } else {
+          this.emit({ kind: "error", text: detail });
+          this.settle({ status: "failed", error: detail });
+          this.kill();
+        }
+        return;
+      }
       this.initResolve?.();
       return;
     }
@@ -3090,7 +3493,7 @@ var QoderStreamJsonDriver = class extends StdioProcess {
       else if (Array.isArray(obj.message?.content)) this.truncated = false;
       if (obj.isApiErrorMessage === true || obj.message?.model === QODER_SYNTHETIC_MODEL) {
         const detail = qoderApiErrorText(obj) ?? "qoder reported a model request failure";
-        if (!this.turnStarted) {
+        if (this.booting || !this.turnStarted) {
           this.failBoot(detail);
           return;
         }
@@ -3121,26 +3524,37 @@ var QoderStreamJsonDriver = class extends StdioProcess {
     if (event) this.emit(event);
   }
   isTerminalResult(obj) {
-    if (obj.subtype === "success") return typeof obj.result === "string";
-    return obj.subtype === "error_during_execution" || obj.subtype === "error_max_turns" || obj.subtype === "error_max_budget_usd";
+    if (!obj || typeof obj !== "object" || typeof obj.subtype !== "string" || obj.subtype.length === 0) return false;
+    if (obj.subtype === "success") return typeof obj.result === "string" || obj.is_error === true;
+    return QODER_ERROR_SUBTYPES.has(obj.subtype) || obj.is_error === true;
   }
   handleResult(line, obj) {
     if (!this.isTerminalResult(obj)) return;
     this.contextWindowSeen = contextWindowFromModelUsage(obj, this.modelSeen) ?? this.contextWindowSeen;
     const event = ADAPTERS.qoder.parseEvent(line);
-    const failed = event?.kind === "error";
+    const failed = obj.is_error === true || QODER_ERROR_SUBTYPES.has(obj.subtype) || event?.kind === "error";
+    const fallbackDetail = (Array.isArray(obj.errors) ? obj.errors.filter((e) => typeof e === "string").join("; ") : "") || (typeof obj.error_message === "string" ? obj.error_message : "") || (typeof obj.result === "string" ? obj.result : "") || "qoder reported a failed result";
+    const errorText = failed ? event?.kind === "error" && event.text ? event.text : fallbackDetail : "";
+    if (this.booting && failed) {
+      this.failBoot(errorText || fallbackDetail);
+      return;
+    }
     if (!this.active) {
-      if (!this.turnStarted && failed) this.failBoot(event?.text ?? "qoder reported a failed result before the first turn");
+      if (!this.turnStarted && failed) this.failBoot(errorText || fallbackDetail);
       return;
     }
     const cancelled = this.cancelRequested;
-    if (event?.text && !(cancelled && failed)) this.emit(event);
+    if (!cancelled) {
+      if (failed) this.emit({ kind: "error", text: errorText || fallbackDetail });
+      else if (event) this.emit(event);
+    }
+    this.cancelUnstartedSteers();
     if (cancelled) {
       this.settle({ status: "cancelled" });
       return;
     }
     if (failed) {
-      this.settle({ status: "failed", error: event?.text ?? "qoder reported a failed result" });
+      this.settle({ status: "failed", error: errorText || fallbackDetail });
       return;
     }
     if (this.truncated) {
@@ -3151,15 +3565,35 @@ var QoderStreamJsonDriver = class extends StdioProcess {
   }
   handleCommandLifecycle(obj) {
     const commandUuid = typeof obj.command_uuid === "string" ? obj.command_uuid : void 0;
-    if (!commandUuid || !this.steers.has(commandUuid)) return;
+    if (!commandUuid) return;
+    const tracked = this.steers.get(commandUuid);
+    if (!tracked) return;
     if (obj.state === "discarded" || obj.state === "cancelled") {
       this.steers.delete(commandUuid);
-      this.emit({ kind: "warning", text: `qoder ${obj.state} the steer ${commandUuid}` });
+      if (!this.cancelRequested) {
+        this.emit({ kind: "warning", text: `qoder ${obj.state} the steer ${commandUuid}` });
+      }
+      return;
+    }
+    if (obj.state === "started") {
+      tracked.started = true;
       return;
     }
     if (obj.state === "completed") this.steers.delete(commandUuid);
   }
+  cancelUnstartedSteers() {
+    if (!this.alive) return;
+    for (const [uuid, meta] of [...this.steers.entries()]) {
+      if (meta.started) continue;
+      this.steers.delete(uuid);
+      void this.controlRequest(
+        { type: "cancel_async_message", subtype: "cancel_async_message", message_uuid: uuid },
+        QODER_CANCEL_TIMEOUT_MS
+      ).catch(() => void 0);
+    }
+  }
   failBoot(detail) {
+    if (this.bootFailure) return;
     this.bootFailure = detail;
     this.initReject?.(new Error(detail));
   }
@@ -3223,7 +3657,7 @@ var QoderStreamJsonDriver = class extends StdioProcess {
     const subtype = typeof request.subtype === "string" ? request.subtype : typeof request.type === "string" ? request.type : "unknown";
     if (requestId === void 0) {
       const detail = `qoder sent a ${subtype} control request without a usable request_id, so it cannot be answered`;
-      if (!this.turnStarted) {
+      if (!this.turnStarted || this.booting) {
         this.failBoot(detail);
         return;
       }
@@ -3358,27 +3792,141 @@ function kimiEffortRefusal(token, offered) {
 function kimiThinkingToken(effort) {
   return effort;
 }
+var KIMI_STEER_UNSUPPORTED_REASON = "kimi session did not advertise steering (initialize _meta.steering.supported !== true); use external_agent_follow_up after the current turn settles.";
+function kimiSteerParseResponse(res) {
+  const record = res ?? {};
+  if (record.outcome === "injected") {
+    return {
+      accepted: true,
+      note: "accepted by kimi _session/steering; guidance enters the steer loop at the next step boundary (not confirmed model-applied yet)"
+    };
+  }
+  if (record.outcome === "promptRequired" && record.reason === "noRunningTurn") {
+    return {
+      accepted: false,
+      reason: "active turn already ended before kimi could accept the steer (noRunningTurn); no prompt was auto-submitted"
+    };
+  }
+  return {
+    accepted: false,
+    reason: `unexpected kimi _session/steering response (${JSON.stringify(res)?.slice(0, 120) ?? String(res)}); no guidance confirmed delivered`
+  };
+}
 function kimiLoginHint(err) {
-  if (!/\blog ?in\b|\bsign ?in\b|logged out|unauthori?zed|credential|api[- ]?key/i.test(err.message)) return void 0;
+  if (!/\blog ?in\b|\bsign ?in\b|logged out|unauthori?zed|authenticat|credential|api[- ]?key/i.test(err.message)) return void 0;
   return `${err.message} \u2014 kimi is not signed in. Run \`kimi login\` and retry.`;
+}
+function codebuddyModeId(mode) {
+  if (mode === "readonly") return "dontAsk";
+  if (mode === "write") return "acceptEdits";
+  return "fullAccess";
+}
+function codebuddyEffortToken(effort) {
+  return effort === "off" ? "disabled" : effort;
+}
+function findCodebuddyConfigOption(configOptions, id, category) {
+  return configOptions.find(
+    (entry) => entry && typeof entry === "object" && (entry.id === id || entry.configId === id || category !== void 0 && entry.category === category)
+  );
+}
+function codebuddyFlatValues(option) {
+  if (!option) return [];
+  const values = [];
+  if (Array.isArray(option.values)) {
+    for (const value of option.values) if (typeof value === "string" && value) values.push(value);
+  }
+  const visit = (raw) => {
+    if (!Array.isArray(raw)) return;
+    for (const entry of raw) {
+      if (typeof entry === "string") {
+        if (entry) values.push(entry);
+        continue;
+      }
+      if (!entry || typeof entry !== "object") continue;
+      const record = entry;
+      if (Array.isArray(record.options)) visit(record.options);
+      else if (typeof record.value === "string" && record.value) values.push(record.value);
+    }
+  };
+  visit(option.options);
+  return values;
 }
 var SESSION_DRIVERS = {
   pi: () => new PiRpcDriver(),
   codex: () => new CodexAppServerDriver(),
-  reasonix: () => new AcpDriver({
-    id: "reasonix",
-    // `--acp` rejects --permission-mode and --effort (verified v1.38.1:
-    // "flag provided but not defined"), so permissions are answered over
-    // the protocol and an effort request cannot be forwarded here.
-    baseArgv: (input) => input.model ? ["--model", input.model] : []
-  }),
   codebuddy: () => new AcpDriver({
     id: "codebuddy",
     baseArgv: (input) => {
-      const argv = input.mode === "readonly" ? ["--permission-mode", "default", "--settings", buildReadonlySettings()] : ["--permission-mode", input.mode === "write" ? "acceptEdits" : "bypassPermissions"];
-      if (input.model) argv.push("--model", input.model);
-      if (input.effort) argv.push("--effort", input.effort);
-      return argv;
+      if (input.mode === "readonly") {
+        return ["--permission-mode", "dontAsk", "--settings", buildReadonlySettings()];
+      }
+      return ["--permission-mode", codebuddyModeId(input.mode)];
+    },
+    steerViaConcurrentPrompt: false,
+    steerRpc: {
+      method: ACP_METHODS.sessionSteer,
+      buildParams: (message) => ({ contentBlocks: [{ type: "text", text: message }] }),
+      parseResponse: (res) => {
+        const record = res && typeof res === "object" ? res : void 0;
+        if (record?.steered === true) {
+          return {
+            accepted: true,
+            note: "accepted by codebuddy session/steer (steered:true); queued for the active turn at the next model step boundary (not confirmed model-applied yet)"
+          };
+        }
+        const reason = typeof record?.reason === "string" ? record.reason : void 0;
+        return {
+          accepted: false,
+          reason: `codebuddy session/steer not applied (${reason ?? "not steerable"}): active turn already ended or is not steerable`
+        };
+      }
+    },
+    configureSession: async ({ sessionId, mode, effort, model, configOptions, call }) => {
+      let advertised = configOptions;
+      const modeId = codebuddyModeId(mode);
+      const modeRes = await call(ACP_METHODS.sessionSetConfigOption, { sessionId, configId: "mode", value: modeId });
+      if (!Array.isArray(modeRes?.configOptions)) {
+        throw new Error(`codebuddy session/set_config_option mode did not return configOptions; cannot verify mode "${modeId}" before prompt`);
+      }
+      advertised = modeRes.configOptions;
+      const actualMode = findCodebuddyConfigOption(advertised, "mode", "mode")?.currentValue;
+      if (actualMode !== modeId) {
+        throw new Error(`codebuddy session mode after set_config_option is "${String(actualMode)}", expected "${modeId}"`);
+      }
+      if (model) {
+        const offeredModels = codebuddyFlatValues(findCodebuddyConfigOption(advertised, "model", "model"));
+        if (!offeredModels.includes(model)) {
+          throw new Error(
+            `codebuddy model "${model}" is not advertised by this session (available: ${offeredModels.join(", ") || "none"}). Refusing start.`
+          );
+        }
+        const modelRes = await call(ACP_METHODS.sessionSetConfigOption, { sessionId, configId: "model", value: model });
+        if (Array.isArray(modelRes?.configOptions)) advertised = modelRes.configOptions;
+        const actualModel = findCodebuddyConfigOption(advertised, "model", "model")?.currentValue;
+        if (actualModel !== model) {
+          throw new Error(`codebuddy model after set_config_option is "${String(actualModel)}", expected "${model}"`);
+        }
+      }
+      if (effort) {
+        const token = codebuddyEffortToken(effort);
+        const thoughtOption = findCodebuddyConfigOption(advertised, "thought_level");
+        const offered = codebuddyFlatValues(thoughtOption);
+        if (!thoughtOption || !offered.includes(token)) {
+          const currentModel = String(findCodebuddyConfigOption(advertised, "model", "model")?.currentValue ?? model ?? "session-default");
+          throw new Error(
+            `codebuddy does not offer thought_level "${token}" on model "${currentModel}" (effort "${effort}", model-dependent options); advertised thought_level values: ${offered.join(", ") || "none"}. Refusing start rather than dropping effort.`
+          );
+        }
+        const effortRes = await call(ACP_METHODS.sessionSetConfigOption, { sessionId, configId: "thought_level", value: token });
+        if (!Array.isArray(effortRes?.configOptions)) {
+          throw new Error(`codebuddy session/set_config_option thought_level "${token}" did not return configOptions to verify`);
+        }
+        advertised = effortRes.configOptions;
+        const actualEffort = findCodebuddyConfigOption(advertised, "thought_level")?.currentValue;
+        if (actualEffort !== token) {
+          throw new Error(`codebuddy thought_level after set_config_option is "${String(actualEffort)}", expected "${token}"`);
+        }
+      }
     }
   }),
   claude: () => new ClaudeStreamJsonDriver(),
@@ -3427,24 +3975,36 @@ var SESSION_DRIVERS = {
         advertised = updated.configOptions;
       }
       if (effort) {
-        const token = dshEffortToken(effort);
         const offered = advertisedConfigValues(advertised, "reasoning_effort");
-        if (!offered.includes(token)) {
+        const candidates2 = dshEffortCandidates(effort);
+        const token = candidates2.find((candidate) => offered.includes(candidate));
+        if (!token) {
           throw new Error(
-            `dsh does not offer reasoning effort "${token}" for this session: ` + (offered.length > 0 ? `session/new advertised ${offered.join(", ")}.` : "session/new advertised no reasoning_effort option.") + " The request is refused rather than downgraded, and the session was not started."
+            `dsh does not offer reasoning effort "${effort}" for this session (candidates tried: ${candidates2.join(", ")}): ` + (offered.length > 0 ? `the selected model advertised ${offered.join(", ")}.` : "the selected model advertised no reasoning_effort values.") + " The request is refused rather than downgraded, and the session was not started."
           );
         }
-        await call(ACP_METHODS.sessionSetConfigOption, {
+        const updatedEffort = await call(ACP_METHODS.sessionSetConfigOption, {
           sessionId,
           configId: "reasoning_effort",
           value: token
         });
+        if (!Array.isArray(updatedEffort?.configOptions)) {
+          throw new Error("dsh session/set_config_option reasoning_effort returned no configOptions");
+        }
+        const effortOption = updatedEffort.configOptions.find(
+          (entry) => entry && typeof entry === "object" && (entry.id === "reasoning_effort" || entry.configId === "reasoning_effort")
+        );
+        if (!effortOption || effortOption.currentValue !== token) {
+          throw new Error(
+            `dsh session/set_config_option reasoning_effort did not apply "${token}" (currentValue ${String(effortOption?.currentValue)}); the session start is refused before any prompt.`
+          );
+        }
       }
     }
   }),
   kimi: () => new AcpDriver({
     id: "kimi",
-    // `kimi acp` is a SUBCOMMAND (verified against kimi-code 2.0.2); the
+    // `kimi acp` is a SUBCOMMAND (source-verified against kimi-code 2.11.1); the
     // `--acp` flag every other dialect but dsh uses does not exist here.
     acpArgv: ["acp"],
     // No startup flags at all: the model and the effort level travel per
@@ -3472,9 +4032,16 @@ var SESSION_DRIVERS = {
     // effort or model rejection fails the start.
     benignModeRejection: kimiBenignModeRejection,
     sessionNewHint: kimiLoginHint,
-    // A concurrent session/prompt during an active turn is rejected with
-    // -32600 and no steer method is advertised, so kimi has no steer.
+    // Concurrent session/prompt during an active turn is rejected (-32600);
+    // steering goes through _session/steering only when advertised.
     steerViaConcurrentPrompt: false,
+    sessionNotices: true,
+    steerExtension: {
+      method: "_session/steering",
+      isSupported: (init) => init?._meta?.steering?.supported === true,
+      unsupportedReason: KIMI_STEER_UNSUPPORTED_REASON,
+      parseResponse: kimiSteerParseResponse
+    },
     configureSession: async ({ sessionId, mode, effort, model, configOptions, setMode, call }) => {
       await setMode(kimiModeId(mode));
       let advertised = configOptions;
@@ -4110,7 +4677,7 @@ function startPersistentTask(agent, taskText, cwd, mode, notify, watchdogMs, mod
     agent,
     provider: adapter.provider,
     requestedMode: mode,
-    effectivePolicy: adapter.sessionPolicy?.(mode) ?? `${adapter.session?.steerNote ?? "session"} (persistent session)`,
+    effectivePolicy: (adapter.sessionPolicy?.(mode) ?? `${adapter.session?.steerNote ?? "session"} (persistent session)`) + (agent === "pi" ? piExtensionPolicySuffix(extras) : ""),
     readOnlyEnforcement: sessionReadOnlyEnforcement(agent, mode),
     model: model ? {
       requested: requestedModel,
@@ -4151,7 +4718,7 @@ function startPersistentTask(agent, taskText, cwd, mode, notify, watchdogMs, mod
     }
     notifyFleetChanged();
   });
-  driver.start({ task: taskText, cwd, mode, model, effort }).then(() => {
+  driver.start({ task: taskText, cwd, mode, model, effort, extensions: extras.extensions, noExtensions: extras.noExtensions }).then(() => {
     task.dispatch = freezeDispatchReceipt({ ...task.dispatch, argv: driver.argv });
   }).catch((err) => {
     if (task.state === "running") {
@@ -4166,15 +4733,21 @@ function startPersistentTask(agent, taskText, cwd, mode, notify, watchdogMs, mod
   });
   return task;
 }
-function effortForwardedOnSession(agent) {
-  return agent !== "reasonix";
+function effortForwardedOnSession(_agent) {
+  return true;
 }
 function effortSessionNote(agent, effort) {
-  if (agent === "reasonix") {
-    return `requested "${effort}"; NOT forwarded \u2014 reasonix --acp accepts no effort flag (the one-shot path would have passed --effort).`;
+  if (agent === "codebuddy") {
+    return `Set inside the ACP session after model selection as session/set_config_option thought_level=${codebuddyEffortToken(effort)} (off maps to disabled); the token is validated against the selected model's advertised thought_level options and verified by echoed currentValue; on an unadvertised or missing thought_level option the session start fails before any prompt.`;
   }
   if (agent === "dsh") {
-    return `Set inside the ACP session as session/set_config_option reasoning_effort=${dshEffortToken(effort)} after the model is selected; the token must appear in the model's advertised configOptions or the session start is refused.`;
+    return `Set inside the ACP session after model selection via session/set_config_option reasoning_effort: exact-first candidate resolution sends the first candidate among [${dshEffortCandidates(effort).join(", ")}] present in the selected model's advertised configOptions; never sends an unadvertised value and never substitutes "" (provider default, which can mean thinking enabled) for off; if no candidate is advertised the session start fails before any prompt.`;
+  }
+  if (agent === "pi") {
+    return `Passed as --thinking "${effort}"; pi clamps an unsupported level to the model's thinkingLevelMap (persistent sessions emit a warning naming the applied level when clamped).`;
+  }
+  if (agent === "qoder") {
+    return `Passed as --reasoning-effort ${qoderEffortArg(effort)} on the session launch argv ("off" is normalized to "none"); validated locally before spawn, and minimal is refused before any process starts.`;
   }
   if (agent === "kimi") {
     return `Set inside the ACP session as session/set_config_option thinking=${kimiThinkingToken(effort)}; kimi advertises that vocabulary per session, and a level it does not offer fails the start rather than being sent \u2014 so this \`forwarded\` claim is asserted before the handshake, and the session either delivers the level or fails loudly; it is never silently dropped.`;
@@ -4185,6 +4758,9 @@ function modelForwardedOnSession(agent) {
   return true;
 }
 function modelSessionNote(agent, model) {
+  if (agent === "codebuddy") {
+    return `Set inside the ACP session as session/set_config_option model=${model}; "${model}" is checked against the model options advertised in session and verified by echoed currentValue, or the start is refused before any prompt.`;
+  }
   if (agent === "dsh") {
     return `Set inside the ACP session as session/set_config_option model; "${model}" is resolved against session/new's advertised model choices and the exact advertised selector value is sent, or the start is refused.`;
   }
@@ -4320,7 +4896,15 @@ function failBeforeStart(task, reason) {
 }
 function startOneshotTask(agent, taskText, cwd, mode, notify, watchdogMs, model, effort, extras = {}) {
   const adapter = ADAPTERS[agent];
-  const adapterDispatch = adapter.buildDispatch({ task: taskText, cwd, mode, model, effort });
+  const adapterDispatch = adapter.buildDispatch({
+    task: taskText,
+    cwd,
+    mode,
+    model,
+    effort,
+    extensions: extras.extensions,
+    noExtensions: extras.noExtensions
+  });
   if (!Number.isInteger(adapterDispatch.promptArgIndex) || adapterDispatch.promptArgIndex < 0 || adapterDispatch.argv[adapterDispatch.promptArgIndex] !== taskText) {
     throw new Error(`Adapter ${agent} produced an invalid dispatch receipt.`);
   }
@@ -4386,6 +4970,7 @@ function startOneshotTask(agent, taskText, cwd, mode, notify, watchdogMs, model,
     startFinalize(task);
     notifyFleetChanged();
   });
+  const parseEventLine = adapter.createEventParser?.() ?? ((line) => adapter.parseEvent(line));
   let buffer = "";
   proc.stdout?.setEncoding("utf8");
   proc.stdout?.on("data", (chunk) => {
@@ -4395,7 +4980,7 @@ function startOneshotTask(agent, taskText, cwd, mode, notify, watchdogMs, model,
     for (const raw of lines) {
       const line = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
       if (!line.trim()) continue;
-      const event = adapter.parseEvent(line);
+      const event = parseEventLine(line);
       if (!event) continue;
       pushEvent(task, event);
     }
@@ -4406,7 +4991,7 @@ function startOneshotTask(agent, taskText, cwd, mode, notify, watchdogMs, model,
   });
   proc.on("close", (code) => {
     if (buffer.trim()) {
-      const event = adapter.parseEvent(buffer.trim());
+      const event = parseEventLine(buffer.trim());
       if (event) pushEvent(task, event);
     }
     task.exitCode = code;
@@ -4455,8 +5040,26 @@ function stopTask(task) {
   notifyFleetChanged();
   return true;
 }
-function validateDispatch(agent, mode, cwd, effort, conflictCwd = cwd) {
+function validateDispatch(agent, mode, cwd, effort, conflictCwd = cwd, piExtensions = {}) {
   const adapter = ADAPTERS[agent];
+  const explicitExtensions = piExtensions.extensions ?? [];
+  const touchesExtensionConfig = explicitExtensions.length > 0 || piExtensions.noExtensions !== void 0;
+  if (touchesExtensionConfig && agent !== "pi") {
+    return { ok: false, reason: `extensions and noExtensions are pi-only options (requested agent "${agent}").` };
+  }
+  if (agent === "pi") {
+    for (const entry of explicitExtensions) {
+      if (typeof entry !== "string" || !entry.trim() || entry.includes("\0")) {
+        return { ok: false, reason: "pi extensions entries must be non-empty paths or builtin:<name> strings without NUL bytes." };
+      }
+    }
+    if (mode === "readonly" && (piExtensions.noExtensions === false || explicitExtensions.length > 0)) {
+      return {
+        ok: false,
+        reason: "pi readonly pins --tools read,grep,find,ls, which filters out extension tools; extensions and noExtensions:false would not make them usable. Use mode 'write' (or 'yolo') for pi with extensions."
+      };
+    }
+  }
   const minMode = adapter.minMode ?? "readonly";
   if (MODE_RANK[mode] < MODE_RANK[minMode]) {
     return {
@@ -5342,12 +5945,14 @@ function receiptFromStartArgs(args, fallbackCwd) {
   const watchdogMs = typeof args.watchdog === "number" && Number.isFinite(args.watchdog) ? Math.max(0, args.watchdog) * 6e4 : DEFAULT_WATCHDOG_MS;
   const model = typeof args.model === "string" ? args.model : void 0;
   const effort = isEffort(args.effort) ? args.effort : void 0;
+  const extensions = Array.isArray(args.extensions) && args.extensions.every((entry) => typeof entry === "string") ? args.extensions : void 0;
+  const noExtensions = typeof args.noExtensions === "boolean" ? args.noExtensions : void 0;
   if (hasSessionDriver(agent)) {
     const driver = SESSION_DRIVERS[agent]();
     return {
       version: 1,
       executable: adapter.bin,
-      argv: driver.buildArgv({ task, cwd, mode, model, effort }),
+      argv: driver.buildArgv({ task, cwd, mode, model, effort, extensions, noExtensions }),
       promptArgIndex: -1,
       prompt: task,
       cwd,
@@ -5357,7 +5962,7 @@ function receiptFromStartArgs(args, fallbackCwd) {
       agent,
       provider: adapter.provider,
       requestedMode: mode,
-      effectivePolicy: adapter.sessionPolicy?.(mode) ?? `${adapter.session?.steerNote ?? "session"} (persistent session)`,
+      effectivePolicy: (adapter.sessionPolicy?.(mode) ?? `${adapter.session?.steerNote ?? "session"} (persistent session)`) + (agent === "pi" ? piExtensionPolicySuffix({ extensions, noExtensions }) : ""),
       readOnlyEnforcement: sessionReadOnlyEnforcement(agent, mode),
       model: model ? { requested: model, forwarded: modelForwardedOnSession(agent), note: modelSessionNote(agent, model) } : { forwarded: false, note: "No model override requested; target CLI/config selects the model." },
       effort: effort ? { requested: effort, forwarded: effortForwardedOnSession(agent), note: effortSessionNote(agent, effort) } : { forwarded: false, note: "No effort override requested; the target CLI/config default applies." },
@@ -5367,7 +5972,7 @@ function receiptFromStartArgs(args, fallbackCwd) {
       transport: "persistent"
     };
   }
-  const adapterDispatch = adapter.buildDispatch({ task, cwd, mode, model, effort });
+  const adapterDispatch = adapter.buildDispatch({ task, cwd, mode, model, effort, extensions, noExtensions });
   return {
     version: 1,
     executable: adapter.bin,
@@ -5744,6 +6349,16 @@ function registerHubTools(pi) {
         Type.Boolean({
           description: "Run in a fresh git worktree under .external-agent/worktrees"
         })
+      ),
+      noExtensions: Type.Optional(
+        Type.Boolean({
+          description: "pi only, write/yolo: false loads pi's configured extensions (default true)."
+        })
+      ),
+      extensions: Type.Optional(
+        Type.Array(Type.String(), {
+          description: "pi only, write/yolo: explicit -e extension paths or builtin:<name> entries."
+        })
       )
     }),
     async execute(_id, params, _signal, _onUpdate, ctx) {
@@ -5777,7 +6392,9 @@ function registerHubTools(pi) {
           base: top.toplevel
         };
       }
-      const checked = validateDispatch(agent, mode, cwd, effort, worktree?.path ?? cwd);
+      const extensions = Array.isArray(params.extensions) ? params.extensions : void 0;
+      const noExtensions = typeof params.noExtensions === "boolean" ? params.noExtensions : void 0;
+      const checked = validateDispatch(agent, mode, cwd, effort, worktree?.path ?? cwd, { extensions, noExtensions });
       if (!checked.ok) {
         meter.recordRefused(checked.reason);
         return {
@@ -5837,7 +6454,9 @@ function registerHubTools(pi) {
         requestedModel,
         brief: params.task,
         verifyCommand: typeof params.verify?.command === "string" ? params.verify.command : void 0,
-        verifyTimeoutSeconds: typeof params.verify?.timeoutSeconds === "number" && Number.isFinite(params.verify.timeoutSeconds) ? params.verify.timeoutSeconds : void 0
+        verifyTimeoutSeconds: typeof params.verify?.timeoutSeconds === "number" && Number.isFinite(params.verify.timeoutSeconds) ? params.verify.timeoutSeconds : void 0,
+        extensions,
+        noExtensions
       });
       const notes = [];
       if (adapter.degraded) notes.push(`note: ${agent} is degraded \u2014 ${adapter.degraded}`);
@@ -6460,7 +7079,7 @@ ${receipts}`), 0, 0);
     description: [
       "Send mid-run guidance to a running external agent task: correct the approach, narrow scope, add a constraint,",
       "or tell it to wrap up early (to cancel instead, use external_agent_stop). Qoder steering requires qodercli",
-      "stable >= 1.1.49 and is refused with the reported version otherwise; support matrix: see skill `external-agent`.",
+      "stable >= 1.2.6 and is refused with the reported version otherwise; support matrix: see skill `external-agent`.",
       "For a settled task, use external_agent_follow_up."
     ].join(" "),
     promptGuidelines: [G_STEER],

@@ -8,13 +8,13 @@ A [pi](https://github.com/earendil-works/pi) extension that lets pi dispatch cod
 
 ```bash
 # Pinned prebuilt (pi update leaves tags alone); rolling @pi-package updates via pi update --extensions
-pi install git:github.com/tom-cat-mao/pi-external-agent@pi-v0.12.0
+pi install git:github.com/tom-cat-mao/pi-external-agent@pi-v0.13.0
 pi install git:github.com/tom-cat-mao/pi-external-agent@pi-package
 # Source tag (loads TS source via pi's loader, not prebuilt JS)
-pi install git:github.com/tom-cat-mao/pi-external-agent@v0.12.0
+pi install git:github.com/tom-cat-mao/pi-external-agent@v0.13.0
 ```
 
-Requires pi ≥ 0.85 and whichever agent CLIs you want to drive (they don't all need to be installed). Switching channels (e.g. from `@v0.11.0` or `@main` to `@pi-v0.12.0`): run `pi remove <old-source>` first, then `pi install <new-source>`, and check `pi list`. Qoder needs `qodercli` on `PATH`, signed in; steering additionally needs an announced stable qodercli ≥ 1.1.49 — see [docs/qoder.md](docs/qoder.md). dsh uses your dsh setup (`~/.dsh`); a scoped permission overlay pins each dispatch's tier, and readonly/write refuse to start when the composition cannot prove it. Models-page provider profiles don't apply to these runs, a plugin added in the web profile needs `dsh plugin --profile acp add <pkg>` to reach them, and the unused `~/.dsh-external-agent` directory is safe to delete.
+Requires pi ≥ 0.85 and whichever agent CLIs you want to drive (they don't all need to be installed). Switching channels (e.g. from `@v0.11.0` or `@main` to `@pi-v0.13.0`): run `pi remove <old-source>` first, then `pi install <new-source>`, and check `pi list`. Qoder needs `qodercli` on `PATH`, signed in; steering additionally needs an announced stable qodercli ≥ 1.2.6 — see [docs/qoder.md](docs/qoder.md). dsh uses your dsh setup (`~/.dsh`); a scoped permission overlay pins each dispatch's tier, and readonly/write refuse to start when the composition cannot prove it. Models-page provider profiles don't apply to these runs, a plugin added in the web profile needs `dsh plugin --profile acp add <pkg>` to reach them, and the unused `~/.dsh-external-agent` directory is safe to delete.
 
 Releases push a `vX.Y.Z` tag to publish the prebuilt `pi-package` branch, `pi-vX.Y.Z` install tag and GitHub Release — details in [docs/release.md](docs/release.md).
 
@@ -42,7 +42,7 @@ Releases push a `vX.Y.Z` tag to publish the prebuilt `pi-package` branch, `pi-vX
 
 ## Capabilities (opt-in)
 
-All off by default; enable per call — `template` (output contract), `verify` (acceptance command after settle), `isolate` (fresh git worktree), `board` (JSONL evidence rows, compare only), `fromTaskId` (relay a settled answer into another session, follow_up only), `offset` (paged answer recall, status only), `/external_agent_stats` (CLI-reported usage counters). Long answers are archived at settle and shown as a handle + summary instead of replaying. Details: [docs/capabilities.md](docs/capabilities.md).
+All off by default; enable per call — `template` (output contract), `verify` (acceptance command after settle), `isolate` (fresh git worktree), `board` (JSONL evidence rows, compare only), `fromTaskId` (relay a settled answer into another session, follow_up only), `offset` (paged answer recall, status only), `noExtensions:false` / `extensions` (`-e`, pi write/yolo only, pi extensions on child), `/external_agent_stats` (CLI-reported usage counters). Long answers are archived at settle and shown as a handle + summary instead of replaying. Details: [docs/capabilities.md](docs/capabilities.md).
 
 ## Agents
 
@@ -50,10 +50,9 @@ All off by default; enable per call — `template` (output contract), `verify` (
 |---|---|---|---|
 | `codex` | OpenAI | yolo | ✅ via `app-server` |
 | `pi` | pi itself (child process) | yolo | ✅ via `--mode rpc` |
-| `reasonix` | DeepSeek-native | yolo (deny rules + OS sandbox still apply) | ✅ via ACP vendor extension |
-| `codebuddy` | Tencent | yolo | ✅ via ACP step-boundary injection |
-| `qoder` | Alibaba | yolo | follow-up ✅; steer ✅ when the announced CLI meets the 1.1.49 baseline |
-| `kimi` | Moonshot | yolo (readonly–yolo over its ACP session; the print spelling is yolo-only) | follow-up ✅; steer ❌ |
+| `codebuddy` | Tencent | yolo | ✅ ACP `session/steer` (step boundary) |
+| `qoder` | Alibaba | yolo | follow-up ✅; steer ✅ when the announced CLI meets the 1.2.6 baseline |
+| `kimi` | Moonshot | yolo (readonly–yolo over its ACP session; the print spelling is yolo-only; readonly does not confine delegated subagent writes) | follow-up ✅; steer ✅ when `_meta.steering.supported` |
 | `claude` | Anthropic | yolo (readonly–yolo; effort low–max, no off) | ✅ via stream-json |
 | `dsh` | DeepSeek harness | yolo (readonly–yolo; dsh's own sandbox enforces the tier) | follow-up ✅; steer ❌ (one prompt in flight) |
 
