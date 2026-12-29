@@ -4,9 +4,9 @@ Distributed via git refs, not npm; prebuilt channels need no local build. Requir
 
 ## Install channels
 
-- **Pinned prebuilt** (recommended fixed version): `pi install git:github.com/tom-cat-mao/pi-external-agent@pi-v0.12.0`. `pi-vX.Y.Z` tags release commits on `pi-package` holding only prebuilt files: `package.json` (`pi.extensions: ["./dist/index.js"]`, zero `dependencies`/`devDependencies`/`scripts`), ESM bundle `dist/index.js`, `skills/`, `templates/`, `hooks/`, READMEs, `LICENSE`; zero `.ts` files. Git-install `npm install --omit=dev --legacy-peer-deps` thus installs nothing and runs no scripts.
+- **Pinned prebuilt** (recommended fixed version): `pi install git:github.com/tom-cat-mao/pi-external-agent@pi-v0.13.0`. `pi-vX.Y.Z` tags release commits on `pi-package` holding only prebuilt files: `package.json` (`pi.extensions: ["./dist/index.js"]`, zero `dependencies`/`devDependencies`/`scripts`), ESM bundle `dist/index.js`, `skills/`, `templates/`, `hooks/`, READMEs, `LICENSE`; zero `.ts` files. Git-install `npm install --omit=dev --legacy-peer-deps` thus installs nothing and runs no scripts.
 - **Rolling prebuilt**: `pi install git:github.com/tom-cat-mao/pi-external-agent@pi-package` tracks the latest prebuilt commit; update via `pi update --extensions`.
-- **Source tag or branch**: `pi install git:github.com/tom-cat-mao/pi-external-agent@v0.12.0` (tag on `main`) or `@main`. `main` keeps `pi.extensions: ["./src/index.ts"]`; pi compiles TS in memory (no local build) but loads source, not prebuilt JS. Pick `@pi-vX.Y.Z`/`@pi-package` for prebuilt JS; `@vX.Y.Z` pins inspectable source.
+- **Source tag or branch**: `pi install git:github.com/tom-cat-mao/pi-external-agent@v0.13.0` (tag on `main`) or `@main`. `main` keeps `pi.extensions: ["./src/index.ts"]`; pi compiles TS in memory (no local build) but loads source, not prebuilt JS. Pick `@pi-vX.Y.Z`/`@pi-package` for prebuilt JS; `@vX.Y.Z` pins inspectable source.
 
 `.tgz`/`.sha256` Release assets are convenience downloads/checksums only, never `pi install` sources: pi treats bare URLs as git sources, not tarballs.
 
@@ -15,11 +15,11 @@ Distributed via git refs, not npm; prebuilt channels need no local build. Requir
 `pi update --extensions` moves `@pi-package`, never tag pins (`pi-v*`, `v*`); pi reconciles to the configured tag ref. Upgrade a pin via remove + install:
 
 ```bash
-pi remove git:github.com/tom-cat-mao/pi-external-agent@pi-v0.12.0
+pi remove git:github.com/tom-cat-mao/pi-external-agent@pi-v0.13.0
 pi install git:github.com/tom-cat-mao/pi-external-agent@pi-v<new>
 ```
 
-Switch channels (`@v0.11.0`/`@main` → `@pi-v0.12.0`) via `pi remove <old-source>` then `pi install <new-source>`, checked by `pi list` (bare git URL removes old unpinned installs). Keeping both duplicates tools.
+Switch channels (`@v0.11.0`/`@main` → `@pi-v0.13.0`) via `pi remove <old-source>` then `pi install <new-source>`, checked by `pi list` (bare git URL removes old unpinned installs). Keeping both duplicates tools.
 
 ## Cutting a release
 

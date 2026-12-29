@@ -90,7 +90,7 @@ function walkFiles(dir: string, base = dir): string[] {
 function assertStagedPackageJson(pkg: Record<string, any>): void {
 	assert.equal(typeof pkg.version, "string");
 	assert.equal(pkg.version, rootPkg.version);
-	assert.equal(pkg.version, "0.12.0");
+	assert.equal(pkg.version, "0.13.0");
 	assert.equal(pkg.type, "module");
 	assert.equal(pkg.main, "./dist/index.js");
 	assert.deepEqual(pkg.pi?.extensions, ["./dist/index.js"]);
@@ -319,7 +319,7 @@ test("smoke script runs end-to-end against a staged temp package", async () => {
 		);
 	}
 	assert.ok(typeof stdout === "string" && stdout.trim().length > 0, `expected non-empty smoke summary, got stdout=${stdout} stderr=${stderr}`);
-	assert.match(stdout, /Smoke OK: prebuilt pi-external-agent v0\.12\.0/);
+	assert.match(stdout, /Smoke OK: prebuilt pi-external-agent v0\.13\.0/);
 	assert.match(stdout, /real-pi-install-list-rpc/);
 });
 
