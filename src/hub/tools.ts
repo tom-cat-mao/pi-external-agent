@@ -1145,7 +1145,7 @@ export function registerHubTools(pi: ExtensionAPI): void {
 		description: [
 			"Send mid-run guidance to a running external agent task: correct the approach, narrow scope, add a constraint,",
 			"or tell it to wrap up early (to cancel instead, use external_agent_stop). Qoder steering requires qodercli",
-			"stable >= 1.1.49 and is refused with the reported version otherwise; support matrix: see skill `external-agent`.",
+			"stable >= 1.2.6 and is refused with the reported version otherwise; support matrix: see skill `external-agent`.",
 			"For a settled task, use external_agent_follow_up.",
 		].join(" "),
 		promptGuidelines: [G_STEER],

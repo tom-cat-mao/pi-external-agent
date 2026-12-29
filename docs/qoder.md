@@ -33,7 +33,7 @@ Receipt says queued/sent for next step boundary, never confirmed applied. Becaus
 
 ## Version gate
 
-`external_agent_steer` requires stable `qodercli_version` from `system/init` ≥ `1.2.6` (verified concurrent input/control pump on `-p --input-format stream-json`). Releases 1.2.0–1.2.5 read stdin sequentially and `await` each turn before reading next line, so steer and interrupt sit unread until turn ends. Legacy 1.1.49 SDK-worker channel is removed in 1.2.7. Missing, malformed, prerelease or older versions refuse steer with reported version; start, status, follow-up and stop keep working.
+`external_agent_steer` requires stable `qodercli_version` from `system/init` ≥ `1.2.6` (verified concurrent input/control pump on `-p --input-format stream-json`). Releases 1.2.0–1.2.5 read stdin sequentially and `await` each turn before reading next line, so steer and interrupt sit unread until turn ends. The legacy 1.1.49 SDK-worker channel does not exist in 1.2.7. Missing, malformed, prerelease or older versions refuse steer with reported version; start, status, follow-up and stop keep working.
 
 ## Cancel, permissions and trust
 
