@@ -1,37 +1,47 @@
 # kimi
 
-The current contract for the `kimi` harness (Moonshot), read off MoonshotAI/kimi-code @2.0.2 and probed live 2026-09-21.
+Contract for `kimi` ACP from MoonshotAI/kimi-code source at `@moonshot-ai/kimi-code@2.11.1` (`bb7aaadbc5bc666ec0753274acc8097ed8203462`, `packages/acp-server/src/` and `agent-core-v2` permission/plan sources).
 
-## Session
+## Session and tiers
 
-A dispatch boots `kimi acp` — a subcommand, not a flag — and the task travels on the protocol. Every spawn sets `KIMI_CODE_NO_AUTO_UPDATE=1` (a self-update would swap the binary under a live session) and strips an ambient `KIMI_MODEL_THINKING_EFFORT` when the dispatch sets an effort level itself.
+A dispatch boots `kimi acp` with `KIMI_CODE_NO_AUTO_UPDATE=1`. Setting `effort` removes `KIMI_MODEL_THINKING_EFFORT` from child env. ACP sessions are interactive, so permission asks reach `session/request_permission`.
 
-`session/new` advertises `model` (raw ids), `thinking` (its values, per model) and `mode` (`default`, `plan`, `auto`, `yolo`). The configure phase then settles mode, model and effort before the first prompt; a rejection fails the session start, so no turn runs under a configuration the caller did not ask for. The one tolerated rejection is a conflict naming the REQUESTED mode as already in force — `set_mode` is not idempotent (plan while in plan throws), and those words reach the driver in `error.data.details` behind a fixed `Internal error` message. A conflict naming any other mode fails the start.
+Configure phase between `session/new` and first `session/prompt`: `session/set_mode`, then `session/set_config_option` `configId:"model"` if `model` set, then `configId:"thinking"` if `effort` set; rejection fails start before any prompt. Sessions may boot in configured/managed mode (`default_permission_mode`, `default_plan_mode`); `plan`→`plan` conflict (`data.details` `Already in plan mode`) is tolerated only when naming requested `plan`. One-shot `-p` pins no tier and refuses effort; production never selects it.
 
-## Tiers
+| Requested | `modeId` | Toggle | Bound by |
+|---|---|---|---|
+| `readonly` | `plan` | plan on, `manual` | Plan guard vetoes Write/Edit (plan file excepted), `TaskStop`, `CronCreate`/`CronDelete` before asks; driver rejects `session/request_permission` |
+| `write` | `auto` | plan off, `auto` | `auto-mode-approve` approves calls and skips user `ask` rules; AskUserQuestion denied by policy; `deny` rules bind; managed `ask` prompts allowed by driver |
+| `yolo` | `yolo` | plan off, `yolo` | Dangerous Bash, sensitive files, `.git` paths and `ask` rules ask and driver approves once; AskUserQuestion answered with first option |
 
-| Requested | Wire mode | What bounds it |
-|---|---|---|
-| `readonly` | `plan` | the plan-mode guard vetoes Write/Edit before approval; the driver rejects every `session/request_permission` as a backstop |
-| `write` | `auto` | never-ask: the dangerous-command guard short-circuits and `auto-mode-approve` approves every tool call, so dangerous Bash runs unasked; AskUserQuestion is denied |
-| `yolo` | `yolo` | dangerous-command asks survive and the driver allows them; AskUserQuestion is approved |
+In `plan`, authorization hooks run before policy chain: plan guard and ExitPlanMode review beat allow rules. `bash-read-only` and `DEFAULT_APPROVE_TOOLS` (`Agent`/`AgentSwarm` included) run unasked; non-read-only Bash, sensitive/git paths and `ask` rules ask (`reject` option offered). Driver `reject` picks `reject_once`/`reject_always` or `cancelled` only if none exists — rejecting never cancels the whole Kimi turn. ExitPlanMode driver picks `plan_revise` (`kind:reject_once`), keeping plan active. Driver `allow` picks first `allow*` kind (`allow_once`/`q0_opt_0`), never `allow_always`.
 
-Plan mode is what makes a readonly label true: elsewhere `git-cwd-write-approve` quietly approves in-workspace Write/Edit. `write` and `yolo` differ in how kimi's own asks are handled — auto raises none, yolo keeps the dangerous-command ask — so neither is claimed to be the more bounded tier.
+## Steering (`_session/steering`)
 
-The one-shot spelling selects no tier — `-p` rejects every permission flag and forces Never Ask — and refuses a below-yolo or effort request instead of labelling what cannot run. No dispatch takes it.
+Advertised in **top-level** `_meta:{steering:{supported:true}}` at `initialize` (outside `agentCapabilities`). Driver calls `_session/steering` with `{sessionId,prompt:[{type:"text",text}]}`.
 
-## Effort and model
+- Not advertised: `driver.steerUnavailableReason` set; hub, relay and direct `driver.steer` refuse without RPC; follow-up works.
+- `{outcome:injected}`: returns `accepted:true` without touching `activePromptId`, `active` or settle.
+- `{outcome:promptRequired,reason:noRunningTurn}`: turn ended before admission; returns `accepted:false` naming ended active turn so hub suggests `external_agent_follow_up`.
 
-Effort is per session: `session/set_config_option` configId `thinking`, the requested level sent verbatim. The vocabulary is advertised per model by `session/new` and re-read from a model set that re-advertises it; an unadvertised level fails the start rather than being guessed at. On the probed model (`kimi-code/k3-256k`) it is `low`, `high`, `max` — `off`, `minimal`, `medium` and `xhigh` refuse at session start. The model travels the same way, configId `model`, raw id (not dsh's provider/model pair), never a startup flag.
+Original `session/prompt` stays open across initial and steered continuation turns, resolving once with one combined answer. Concurrent `session/prompt` is never used for steering (`-32600` `another turn is already in progress`). `session/cancel` cancels active and steered turns.
 
-## Permissions, steering, usage, auth
+## Model, effort, notices, usage, errors, auth
 
-`session/request_permission` is answered mechanically: readonly selects a reject option (or cancels when none is offered), write/yolo allow. Steering does not exist — a concurrent `session/prompt` is rejected (-32600) and no steer method is advertised — so `external_agent_steer` refuses and guidance waits for the turn to end; follow-up keeps the conversation. `usage_update {used, size}` reports context tokens, not cost, once per turn and after the settle; kimi advertises no such capability, and it never enters the meter — the driver keeps reading past the settle so the figure reaches the status line. A replayed conversation arriving as `session/update` chunks is dropped: the driver clears its turn buffers when the prompt is sent. A logged-out `session/new` answers -32000 with an auth complaint, which the driver expands into the `kimi login` hint.
+- Model option `id:"model"` `value` is raw model alias sent verbatim; `name` is display label. Unknown ids reject `-32602`. `modelSeen` maps `currentValue` to option `name` fallback value.
+- Thinking option `id:"thinking"` offers `options[].value` `["off",...supportEfforts]` or `["off","on"]` (`off` omitted when `alwaysThinking`; option omitted when `thinkingSupported` false). Effort sent verbatim only if advertised, else fails start. Responses return `{configOptions}`.
+- `clientCapabilities.session.notices={}` (`sessionNotices`) routes retry/auto-review notices to `sessionUpdate:"notice"`; driver emits `warning` events instead of polluting `messageBuffer`. Partial buffers flush before failed prompt settles `failed`.
+- Prompt `stopReason` is only `end_turn`, `cancelled` or `refusal`, mapped to `done`/`cancelled`/`failed`. Non-auth failure rejects `-32603` with engine message; post-cancel failure maps to `cancelled`.
+- `usage_update {used,size}` arrives after outer settle: context tokens/window only, never meter.
+
+## Auth hint
+
+Logged-out `session/new` and auth failures reject `-32000` (`authRequired`) with message `Authentication required` (or with `: <detail>`). `kimiLoginHint` matches `authenticat` and appends `kimi login` guidance.
+
+## Live verification
+
+Live ACP turns on `kimi` 2.11.1 verified: readonly direct-write file guard holds (`done`, no file), `model` display label and context usage report (`contextWindow` and `contextTokens` populated), `_session/steering` returns `injected` and guidance is applied mid-turn, `effort:"low"` applies, and unadvertised `off` fails before prompt naming advertised levels.
 
 ## Known limitations
 
-Plan mode is agent-scoped: the guard is per agent and the mode broadcast carries the permission mode alone, not plan state. `Agent`/`AgentSwarm` are approved by the default-tool list in every mode, and `git-cwd-write-approve` has no mode check — so a DELEGATED write under readonly is statically reachable with no driver-visible ask, while a direct one is live-verified vetoed.
-
-## Verification
-
-Live-probed 2026-09-21: the advertised config options; `session/set_mode plan`; the plan guard vetoing Write with no ask and no file; `ExitPlanMode` asking and the driver's rejection holding; `usage_update` once per turn, after the settle, outside the meter; the per-model effort refusals. An ambient `KIMI_MODEL_THINKING_EFFORT`'s precedence and the auth-failure wording stay source-read.
+- **Delegated subagent writes under readonly**: `Agent`/`AgentSwarm` are auto-approved with no ask. Subagents inherit `manual` permission but NOT plan state, and `git-cwd-write-approve` approves workspace Write/Edit without mode check or `session/request_permission` (user `allow` rules also apply). Delegated writes inside a git workspace can run under readonly unseen by driver; subagent Bash asks still reach driver and are rejected. Receipt `sessionPolicy` and matrix state this; readonly is not an OS sandbox.

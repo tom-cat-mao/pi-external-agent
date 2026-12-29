@@ -14,12 +14,12 @@
  *                every permission flag and forces Never Ask, so that spelling is yolo-only.
  *                Why: .agents/notes/implemented/2026-09-21-kimi-acp-driver.md
  *   codebuddy -> Tencent; Claude-Code-compatible surface, yolo default (all tiers open);
- *                readonly runs default mode with a runtime-built --settings hook.
+ *                ACP session tiers are dontAsk/acceptEdits/fullAccess (one-shot yolo is
+ *                bypassPermissions); readonly adds --settings rules + Bash hook.
  *                Why: .agents/notes/implemented/2026-09-07-codebuddy-readonly-hook.md
  *   claude    -> Anthropic; Claude-Code-compatible surface via pi's own gateway, yolo default
  *                (all tiers open), driven as a stream-json persistent session.
  *                Why: .agents/notes/implemented/2026-09-19-claude-adapter-modernization.md
- *   reasonix  -> DeepSeek-native harness (prefix-cache tuned), yolo default
  *   qoder     -> yolo default, stream-json driven; steering is version-gated.
  *                Why: .agents/notes/implemented/2026-09-15-qoder-steering-version-gate.md
  *   dsh       -> DeepSeek harness; yolo default, all three tiers pinned by a
@@ -29,13 +29,14 @@
  *
  * Effort flags as currently supported (hub/registry.ts refuses anything else):
  *   pi        -> --thinking <off|minimal|low|medium|high|xhigh|max>
- *   codebuddy -> --effort <minimal|low|medium|high|xhigh|max>
+ *   codebuddy -> --effort <minimal|low|medium|high|xhigh|max> on one-shot ("off" refused
+ *                there); inside an ACP session session/set_config_option thought_level
+ *                (<disabled|minimal|low|medium|high|xhigh|max>) validated per model
  *   claude    -> --effort <low|medium|high|xhigh|max>
- *   codex     -> -c model_reasoning_effort="<off|minimal|low|medium|high|xhigh>" (no dedicated flag; "off" -> "none")
+ *   codex     -> --effort <off|minimal|low|medium|high|xhigh|max> (0.180 exec flag, aliases reasoning_effort; "off" -> "none")
  *   kimi      -> none on the one-shot path (refused, see KIMI_ONESHOT_EFFORT_REFUSAL);
  *                inside an ACP session: session/set_config_option thinking <level>, sent
  *                verbatim and validated against the vocabulary session/new advertises
- *   reasonix  -> --effort <LEVEL> mapped onto the relay's vocabulary disabled|low|high|max
  *   qoder     -> --reasoning-effort <off|low|medium|high|xhigh|max> (no "minimal")
  *   dsh       -> none on the one-shot path (refused, see DSH_ONESHOT_EFFORT_REFUSAL);
  *                inside an ACP session: session/set_config_option reasoning_effort <off|low|high|max>
@@ -44,7 +45,7 @@
 import { fileURLToPath } from "node:url";
 import { dshOverlayPath, prepareDshLaunch, type DshProfile } from "./dsh-launch.ts";
 
-export type AgentId = "codex" | "pi" | "kimi" | "codebuddy" | "claude" | "reasonix" | "qoder" | "dsh";
+export type AgentId = "codex" | "pi" | "kimi" | "codebuddy" | "claude" | "qoder" | "dsh";
 
 /** Permission mode requested at dispatch; each adapter maps it to real CLI flags. */
 export type Mode = "readonly" | "write" | "yolo";
@@ -62,38 +63,28 @@ export type Effort = (typeof EFFORT_LEVELS)[number];
  * session drivers in drivers/ can map with the same vocabulary the
  * one-shot buildDispatch paths use instead of re-deriving it.
  *
- * codex: "off" is spelled "none" (both the -c config override and app-server).
+ * codex: "off" is spelled "none" (both `exec --effort` and app-server `turn/start`).
  */
+export const CODEX_SUPPORTED_EFFORTS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const satisfies readonly Effort[];
+
 export function codexEffortToken(effort: Effort): string {
+	if (!(CODEX_SUPPORTED_EFFORTS as readonly string[]).includes(effort)) {
+		throw new Error(`codex: unsupported reasoning effort ${JSON.stringify(effort)}`);
+	}
 	return effort === "off" ? "none" : effort;
 }
 
-/**
- * reasonix: the configured og relay declares the DeepSeek vocabulary
- * (disabled|low|high|max); requesting anything else is a hard error there.
- * off->disabled  minimal->low  low->low  medium->high  high->high
- * xhigh->max  max->max   (xhigh->max mirrors pi's own thinkingLevelMap for
- * this exact relay model)
- */
-const REASONIX_EFFORT_TOKENS: Record<Effort, string> = {
-	off: "disabled",
-	minimal: "low",
-	low: "low",
-	medium: "high",
-	high: "high",
-	xhigh: "max",
-	max: "max",
-};
-
-export function reasonixEffortToken(effort: Effort): string {
-	return REASONIX_EFFORT_TOKENS[effort];
+export function codexSandboxMode(mode: Mode): string {
+	if (mode === "readonly") return "read-only";
+	if (mode === "write") return "workspace-write";
+	if (mode === "yolo") return "danger-full-access";
+	throw new Error(`codex: unsupported mode ${JSON.stringify(mode)} (expected readonly, write, or yolo)`);
 }
 
 /**
- * dsh's normalized effort mapping. The ACP reasoning_effort selector is
- * model-dependent; these target tokens are validated against the selected
- * model's advertised vocabulary before the session publishes a prompt. Same
- * four target steps as the reasonix relay, so the same mapping:
+ * dsh's DeepSeek-native primary effort tokens only — not the ACP resolution
+ * rule. The ACP reasoning_effort selector is model-dependent; sessions resolve
+ * against dshEffortCandidates instead. DeepSeek-native scale:
  *   off->off  minimal->low  low->low  medium->high  high->high
  *   xhigh->max  max->max
  */
@@ -109,6 +100,27 @@ const DSH_EFFORT_TOKENS: Record<Effort, string> = {
 
 export function dshEffortToken(effort: Effort): string {
 	return DSH_EFFORT_TOKENS[effort];
+}
+
+/**
+ * Exact-first candidate tokens for dsh's ACP reasoning_effort selector, resolved
+ * against the selected model's advertised vocabulary. DeepSeek-native and pi-ai
+ * vocabularies differ (off/none/disabled vs low/medium/high, xhigh vs max), so the
+ * first candidate present in the model's list wins. "" is never a candidate:
+ * dsh spells Provider default as "", which can mean thinking enabled — never off.
+ */
+const DSH_EFFORT_CANDIDATES: Record<Effort, readonly string[]> = {
+	off: ["off", "none", "disabled"],
+	minimal: ["minimal", "low"],
+	low: ["low"],
+	medium: ["medium", "high"],
+	high: ["high"],
+	xhigh: ["xhigh", "max"],
+	max: ["max"],
+};
+
+export function dshEffortCandidates(effort: Effort): string[] {
+	return [...DSH_EFFORT_CANDIDATES[effort]];
 }
 
 /** The codex-vocabulary value dsh reads from DSH_PERMISSION_MODE. */
@@ -168,16 +180,48 @@ export interface BuildArgsInput {
 	model?: string;
 	/** Requested reasoning effort; the adapter maps it to real CLI flags. */
 	effort?: Effort;
+	/** pi only: explicit `-e` extension paths or `builtin:<name>` entries. */
+	extensions?: string[];
+	/** pi only: false omits `--no-extensions` so pi loads its configured extensions. */
+	noExtensions?: boolean;
+}
+
+export interface PiExtensionOptions {
+	extensions?: string[];
+	noExtensions?: boolean;
+}
+
+/** `--no-extensions` stays the default; `-e` entries still load explicitly on pi. */
+export function piExtensionFlags(options: PiExtensionOptions = {}): string[] {
+	const flags: string[] = [];
+	if (options.noExtensions !== false) flags.push("--no-extensions");
+	for (const extension of options.extensions ?? []) flags.push("-e", extension);
+	return flags;
+}
+
+/** Receipt fragment naming an opted-in extension setup (empty for the default). */
+export function piExtensionPolicySuffix(options: PiExtensionOptions = {}): string {
+	const explicit = options.extensions ?? [];
+	if (options.noExtensions !== false && explicit.length === 0) return "";
+	const scope = options.noExtensions === false ? "default pi extensions enabled (no --no-extensions)" : "--no-extensions with explicit -e";
+	return explicit.length > 0 ? `; ${scope}: ${explicit.join(", ")}` : `; ${scope}`;
 }
 
 /**
  * How a readonly turn is really bounded, named by whoever does the bounding.
  * The target harness is not always it: claude's `dontAsk` CLI mode denies
  * every tool the user did not pre-approve before a driver permission callback
- * could be reached, and a reasonix ACP session pins no tier at all, so its
- * confinement is the driver rejecting `session/request_permission` prompts.
+ * could be reached.
  */
-export const READ_ONLY_ENFORCEMENTS = ["harness-enforced", "cli-mode", "driver-rejected-prompts", "plan-mode-guard", "not-enforced", "not-applicable"] as const;
+export const READ_ONLY_ENFORCEMENTS = [
+	"harness-enforced",
+	"best-effort",
+	"cli-mode",
+	"driver-rejected-prompts",
+	"plan-mode-guard",
+	"not-enforced",
+	"not-applicable",
+] as const;
 export type ReadOnlyEnforcement = (typeof READ_ONLY_ENFORCEMENTS)[number];
 
 export interface AdapterDispatch {
@@ -271,10 +315,10 @@ export interface Adapter {
 	enforcesReadOnly: boolean;
 	/**
 	 * The enforcement a readonly turn's receipt reports, when the target
-	 * harness is not the enforcer: claude's `dontAsk` CLI mode ("cli-mode"),
-	 * or the reasonix driver rejecting permission prompts
-	 * ("driver-rejected-prompts"). Unset means the harness's own layer — a
-	 * sandbox, a tool allowlist, settings rules — is the enforcer.
+	 * harness is not the enforcer: claude's `dontAsk` CLI mode ("cli-mode").
+	 * "driver-rejected-prompts" remains in the enum as a legacy label that no
+	 * current adapter emits. Unset means the harness's own layer — a sandbox,
+	 * a tool allowlist, settings rules — is the enforcer.
 	 */
 	readonlyEnforcement?: ReadOnlyEnforcement;
 	/**
@@ -306,6 +350,8 @@ export interface Adapter {
 	buildDispatch(input: BuildArgsInput): AdapterDispatch;
 	/** Return null for lines that carry no useful signal. */
 	parseEvent(line: string): AgentEvent | null;
+	/** Optional per-process stateful parser (for streams where error events can be retried). */
+	createEventParser?(): (line: string) => AgentEvent | null;
 	/** Optional final-answer extraction when the stream alone is ambiguous. */
 	finalAnswer?(events: AgentEvent[]): string | undefined;
 }
@@ -334,23 +380,38 @@ function parseCodexLine(line: string): AgentEvent | null {
 			text: `in=${u.input_tokens ?? 0} out=${u.output_tokens ?? 0} cached=${u.cached_input_tokens ?? 0}`,
 		};
 	}
-
+	if (obj.type === "turn.failed") {
+		const message = obj.error?.message ?? obj.message;
+		return message ? { kind: "error", text: String(message) } : { kind: "error", text: "codex turn failed" };
+	}
+	if (obj.type === "error") {
+		return obj.message ? { kind: "error", text: String(obj.message) } : { kind: "error", text: "codex stream error" };
+	}
+	// Emit item content once, on completion; command/file items emit on started so long
+	// running tools are visible. Never parse non-JSON stderr here — exec --json writes
+	// "Reading additional input from stdin..." to stderr.
 	const item = obj.item;
 	if (!item) return null;
+	if (obj.type === "item.started") {
+		if (item.type === "command_execution") return { kind: "tool", text: `$ ${item.command ?? ""}`.trim() };
+		if (item.type === "file_change") {
+			const paths = Array.isArray(item.changes) ? item.changes.map((c: any) => c?.path).filter(Boolean).join(", ") : "";
+			return { kind: "tool", text: `edit ${paths}`.trim() };
+		}
+		return null;
+	}
+	if (obj.type !== "item.completed") return null;
 
 	switch (item.type) {
 		case "agent_message":
 			return item.text ? { kind: "message", text: item.text } : null;
 		case "reasoning":
 			return item.text ? { kind: "reasoning", text: item.text } : null;
-		case "error":
-			// Non-fatal in this family: exit code is the authority on success.
-			return item.message ? { kind: "warning", text: item.message } : null;
-		case "command_execution":
-			return { kind: "tool", text: `$ ${item.command ?? ""}`.trim() };
-		case "file_change":
-		case "patch_apply":
-			return { kind: "tool", text: `edit ${item.path ?? ""}`.trim() };
+		case "error": {
+			if (!item.message) return null;
+			const warning = item.severity === "warning" || /warning/i.test(String(item.message));
+			return { kind: warning ? "warning" : "error", text: String(item.message) };
+		}
 		default:
 			return null;
 	}
@@ -371,19 +432,18 @@ function codexFamily(
 		useFor,
 		defaultMode: "yolo",
 		maxMode: "yolo",
-		// The codex protocol tops out at "xhigh"; "max" is a pi/claude-family level.
-		supportedEfforts: ["off", "minimal", "low", "medium", "high", "xhigh"],
+		// Codex models may advertise "max" in model/list; per-model checks run at session start.
+		supportedEfforts: [...CODEX_SUPPORTED_EFFORTS],
 		session,
 		enforcesReadOnly: true,
 		buildDispatch({ task, cwd, mode, model, effort }) {
 			const argv = ["exec", "--json", "--skip-git-repo-check", "-C", cwd];
 			// All three modes are real sandbox policies in this family, not prompt requests.
-			const sandbox = mode === "readonly" ? "read-only" : mode === "write" ? "workspace-write" : "danger-full-access";
+			const sandbox = codexSandboxMode(mode);
 			argv.push("--sandbox", sandbox);
 			if (model) argv.push("--model", model);
-			// No dedicated flag exists; -c parses the value as TOML, hence the quotes.
-			const token = effort ? codexEffortToken(effort) : undefined;
-			if (token) argv.push("-c", `model_reasoning_effort="${token}"`);
+			const token = effort !== undefined ? codexEffortToken(effort) : undefined;
+			if (token) argv.push("--effort", token);
 			argv.push(task);
 			return {
 				argv,
@@ -397,7 +457,7 @@ function codexFamily(
 				effort: effortReceipt(
 					effort,
 					true,
-					`Passed as -c model_reasoning_effort="${token}" (${effort === "off" ? "off is spelled none in this family" : "config override; no dedicated flag exists"}).`,
+					`Passed as --effort ${token} (${effort === "off" ? "off is spelled none in this family" : "0.180 exec flag, alias reasoning_effort"}).`,
 				),
 			};
 		},
@@ -520,23 +580,23 @@ function parseClaudeFamilyStreamLine(line: string): AgentEvent | null {
 }
 
 /**
- * Runtime-built `--settings` JSON for the codebuddy readonly tier. Replaces the
- * old plan-mode mapping (verified 2026-09-09 against codebuddy 2.147.0 ACP):
- * settings-injected permissions.allow/deny and hooks.PreToolUse are fully
- * honored under --acp, and a rule-layer deny is a SILENT refusal — no prompt,
- * no request_permission round-trip, the turn continues. plan mode, by contrast,
- * dies wholesale when the driver auto-rejects its permission request.
- * (--disallowedTools is ignored under ACP; everything must go through
- * --settings.) The Bash hook path is resolved from this module's directory at
- * call time, so it stays correct wherever the extension is installed.
+ * Runtime-built `--settings` JSON for the codebuddy readonly tier (ACP session
+ * runs under dontAsk; one-shot default mode passes the same settings). Verified
+ * on CodeBuddy 2.192 ACP: settings allow/deny rules, subagent tool denies
+ * (Agent/Task/DelegateTool) and the PreToolUse Bash hook deny silently — no
+ * request_permission round-trip, and the turn keeps running. --settings cannot
+ * passes rules inline without writing user settings files, and Bash stays out
+ * of permissions.deny so the hook runs to classify read-only commands.
+ * The Bash hook path is resolved from this module's directory at call time, so
+ * it stays correct wherever the extension is installed.
  */
 export function buildReadonlySettings(): string {
 	const hookPath = fileURLToPath(new URL("../hooks/codebuddy-readonly.js", import.meta.url));
 	const quotedHookPath = `'${hookPath.replaceAll("'", `'\\''`)}'`;
 	return JSON.stringify({
 		permissions: {
-			allow: ["Read", "Grep", "Glob", "LS", "WebSearch", "WebFetch"],
-			deny: ["Edit", "Write", "MultiEdit", "NotebookEdit"],
+			allow: ["Read", "Grep", "Glob", "NotebookRead", "WebSearch", "WebFetch"],
+			deny: ["Edit", "Write", "MultiEdit", "NotebookEdit", "NotebookWrite", "PowerShell", "Agent", "Task", "DelegateTool"],
 		},
 		hooks: {
 			PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: `node ${quotedHookPath}` }] }],
@@ -585,6 +645,7 @@ function claudeFamily(
 		degraded,
 		buildDispatch({ task, mode, model, effort }) {
 			const argv = ["-p", task, "--output-format", outputFormat];
+			if (id === "claude" && outputFormat === "stream-json") argv.push("--verbose");
 			// "plan" mode is enforced by the harness; it cannot write or run commands.
 			// "acceptEdits" auto-approves file edits only. bypassPermissions (codebuddy)
 			// runs everything — the codex danger-full-access analogue; verified headless
@@ -673,17 +734,21 @@ const KIMI_ONESHOT_EFFORT_REFUSAL =
 function kimiSessionPolicy(mode: Mode): string {
 	if (mode === "readonly") {
 		return (
-			"kimi plan mode: the guard vetoes Write/Edit before approval (every other mode quietly approves in-workspace writes " +
-			"and edits), and the driver rejects every session/request_permission as a fail-closed backstop"
+			"kimi plan mode (2.11.1): plan guard vetoes direct Write/Edit (plan file excepted), TaskStop and CronCreate/CronDelete before approval, " +
+			"and the driver rejects every session/request_permission; read-only Bash and allow-listed read tools run unasked. " +
+			"Delegated subagents do not inherit plan state and can write inside a git workspace without an ask"
 		);
 	}
 	if (mode === "write") {
 		return (
-			"kimi auto mode: the dangerous-command ask does not fire (the guard short-circuits in auto, and auto-mode-approve then approves " +
-			"every tool call), so dangerous Bash runs unasked; the driver allows any ask a user-configured rule still raises, and AskUserQuestion is denied"
+			"kimi auto mode (Never Ask): auto-mode-approve approves tool calls so dangerous Bash runs unasked and user ask rules do not prompt; " +
+			"AskUserQuestion is denied by policy; deny rules and managed deny/ask rules still bind (managed asks are allowed by driver)"
 		);
 	}
-	return "kimi yolo mode: dangerous-command asks survive and the driver allows them (write/auto raises none); " + "AskUserQuestion is approved";
+	return (
+		"kimi yolo mode (upstream Ask When Needed): dangerous-command, sensitive-file, .git and user/managed ask asks survive and the driver " +
+		"allows once; AskUserQuestion is answered with its first option"
+	);
 }
 
 const kimiAdapter: Adapter = {
@@ -692,17 +757,17 @@ const kimiAdapter: Adapter = {
 	provider: "Moonshot",
 	useFor:
 		"Execution workhorse like codex and pi: code writing and task execution. " +
-		"All three tiers are real over its ACP session; write and yolo differ in how kimi's own asks are handled (auto raises none).",
+		"All three tiers run over its ACP session; write (auto) skips asks and yolo keeps dangerous asks that the driver approves.",
 	defaultMode: "yolo",
 	maxMode: "yolo",
 	// The one-shot spelling's floor does not apply to the session path, which
 	// serves every tier (see KIMI_ONESHOT_TIER_REFUSAL for the print-mode floor).
 	supportedEfforts: EFFORT_LEVELS,
 	session: {
-		steer: false,
+		steer: true,
 		followUp: true,
 		steerNote:
-			"none: a concurrent session/prompt during an active turn is rejected (-32600) and kimi advertises no steer method, so guidance waits for the turn to end",
+			"_session/steering when initialize top-level _meta.steering.supported is true (otherwise steer refuses and follow-up works); concurrent session/prompt is never used for steer",
 	},
 	sessionPolicy: kimiSessionPolicy,
 	// Not a sandbox: the plan-mode guard plus the driver's rejections are the
@@ -774,160 +839,55 @@ const kimiAdapter: Adapter = {
 	},
 };
 
-// ---------------------------------------------------------------------------
-// Reasonix — DeepSeek-native harness; eventwire JSONL on stdout via
-// `run --output-format stream-json`, verified by hand on 2026-08-07 against
-// reasonix v1.21.0:
-//   reasonix run --output-format stream-json --dir <cwd> \
-//     --permission-mode manual --effort low "<task>"
-// Each line is one eventwire object ({"kind": ...}); the final line is the
-// same result object as `-p --output-format json` ({type:"result", is_error,
-// result, usage}). An earlier revision of this adapter used `-p --output-format
-// json`, which emits ONLY that final object — the extension's status view had
-// nothing to show mid-run. stream-json restores live tool/message/usage events.
-//
-// Configured provider: the multi-model gateway configured in pi, whose default model is
-// og/deepseek-v4-flash; model_overrides in ~/.reasonix/config.toml select the
-// per-model wire shape (deepseek for og/deepseek-*, glm for og/glm-5.1,
-// vanilla OpenAI for dog/gpt-* and dog/grok-4.5). The adapter maps pi's
-// effort scale onto the default model's declared DeepSeek vocabulary
-// (disabled|low|high|max), so a request never hits reasonix's "not listed in
-// supported_efforts" error:
-//   off->disabled  minimal->low  low->low  medium->high  high->high
-//   xhigh->max  max->max   (xhigh->max mirrors pi's own thinkingLevelMap for
-//   this exact relay model)
-//
-// Permission mapping for the one-shot spelling below (headless approval
-// resolution is documented in CLI.md). No dispatch takes this path — reasonix
-// has a session driver, so the hub always boots `--acp` — but the mapping is
-// kept truthful for it:
-//   readonly -> manual: no prompt exists headless, so writer fallback and
-//             explicit ask decisions fail CLOSED; readers still run. The CLI
-//             is the enforcer here, unlike the ACP session.
-//   write    -> acceptEdits: file-edit tools allowed; other ask decisions
-//             (including Bash) still fail closed.
-//   yolo     -> bypassPermissions: ordinary calls run despite ask rules, but
-//             configured deny rules and the OS sandbox (bash = "enforce" in
-//             the default config) still apply — bounded yolo, not raw root.
-// ---------------------------------------------------------------------------
+export function qoderEffortArg(effort: string): string {
+	// Qoder's canonical supportedEfforts token is "none" ("off"/"disabled" are aliases normalized by vo()).
+	return effort === "off" ? "none" : effort;
+}
 
-const reasonixAdapter: Adapter = {
-	id: "reasonix",
-	bin: "reasonix",
-	provider: "DeepSeek-native (esengine/deepseek-reasonix)",
-	useFor:
-		"Execution workhorse like codex and pi, running on a DeepSeek-native harness tuned for prefix-cache " +
-		"stability. Default model is og/deepseek-v4-flash via the user's own relay; omit the model " +
-		"parameter unless a different provider is genuinely needed. " +
-		"yolo is bounded: deny rules and the OS bash sandbox still apply.",
-	defaultMode: "yolo",
-	maxMode: "yolo",
-	supportedEfforts: EFFORT_LEVELS,
-	// `reasonix --acp` (verified v1.38.1): initialize advertises
-	// _meta["reasonix.io"].sessionSteer.method, which is the only supported
-	// way to steer — never hardcode it. Note: the ACP entry point accepts
-	// --model but neither --permission-mode nor --effort, so permissions are
-	// answered over session/request_permission and effort cannot be forwarded.
-	session: {
-		steer: true,
-		followUp: true,
-		steerNote: "advertised sessionSteer method; steer_accepted injects at the next step boundary, queued_followup means it missed the turn",
-	},
-	enforcesReadOnly: true,
-	// Over ACP — the path every dispatch takes, since a session driver exists —
-	// nothing pins the tier (`acp` rejects --permission-mode), so readonly
-	// rests on this driver rejecting session/request_permission prompts. That
-	// only confines while the CLI boots sessions in Ask (≤1.38.7); from 1.38.8
-	// it hardcodes workspace-write and readonly stops confining silently.
-	readonlyEnforcement: "driver-rejected-prompts",
-	buildDispatch({ task, cwd, mode, model, effort }) {
-		const argv = ["run", "--output-format", "stream-json", "--dir", cwd];
-		const permissionMode = mode === "readonly" ? "manual" : mode === "write" ? "acceptEdits" : "bypassPermissions";
-		argv.push("--permission-mode", permissionMode);
-		if (model) argv.push("--model", model);
-		const mapped = effort ? reasonixEffortToken(effort) : undefined;
-		if (mapped) argv.push("--effort", mapped);
-		argv.push(task);
-		return {
-			argv,
-			promptArgIndex: argv.length - 1,
-			cwdForwardedToCli: true,
-			effectivePolicy: `--permission-mode ${permissionMode}` + (mode === "yolo" ? " (deny rules and OS bash sandbox still apply)" : ""),
-			// This one-shot spelling is the only path where a tier is pinned: the
-			// CLI fails ask decisions closed headless. The ACP path pins nothing
-			// and carries readonlyEnforcement above instead — see its comment.
-			readOnlyEnforcement: mode === "readonly" ? "harness-enforced" : "not-applicable",
-			model: model
-				? {
-						requested: model,
-						forwarded: true,
-						note: "Passed as --model; accepts a configured provider name, a bare model id, or a provider/model reference.",
-					}
-				: { forwarded: false, note: "No model override requested; the configured default_model applies." },
-			effort: effortReceipt(
-				effort,
-				true,
-				effort
-					? `Passed as --effort ${mapped} (mapped from "${effort}" onto the og relay's declared DeepSeek vocabulary disabled|low|high|max).`
-					: "No effort override requested; the provider's default_effort (max) applies.",
-			),
-		};
-	},
-	parseEvent(line) {
-		let obj: any;
-		try {
-			obj = JSON.parse(line);
-		} catch {
+function qoderResultUsage(rec: any): CliUsage | undefined {
+	const usage = claudeUsage(rec);
+	if (!usage) return undefined;
+	if (!usage.in && !usage.out && !usage.cached) return undefined; // Qoder zeroes token counts unless internal expose flag set
+	return usage;
+}
+
+function qoderResultEvent(rec: any): AgentEvent {
+	const text = typeof rec.result === "string" ? rec.result : "";
+	const nonSuccessSubtype = typeof rec.subtype === "string" && rec.subtype !== "success";
+	const errors = Array.isArray(rec.errors)
+		? rec.errors.filter((item: unknown): item is string => typeof item === "string" && item.trim().length > 0)
+		: [];
+	const failed = rec.is_error === true || nonSuccessSubtype || errors.length > 0 || /^API Error/i.test(text);
+	const detail =
+		errors.length > 0
+			? errors.join("; ")
+			: text ||
+				(typeof rec.error_message === "string" && rec.error_message.trim() ? rec.error_message.trim() : "") ||
+				(typeof rec.terminal_reason === "string" && rec.terminal_reason.trim() ? rec.terminal_reason : "") ||
+				(nonSuccessSubtype ? String(rec.subtype) : "");
+	const event: AgentEvent = failed
+		? { kind: "error", text: detail || "agent reported is_error without detail" }
+		: { kind: "message", text };
+	const usage = qoderResultUsage(rec);
+	if (usage) event.usage = usage;
+	// Qoder 1.2.7 hardcodes total_cost_usd: 0 (accounting uses total_credits), so this never fires in practice
+	// but stays faithful if a future build reports real USD.
+	if (typeof rec.total_cost_usd === "number" && rec.total_cost_usd !== 0) event.costUsd = rec.total_cost_usd;
+	return event;
+}
+
+function parseQoderStreamLine(line: string): AgentEvent | null {
+	try {
+		const obj = JSON.parse(line);
+		if (obj && typeof obj === "object" && obj.type === "result") {
+			if (typeof obj.subtype === "string" || obj.is_error === true) return qoderResultEvent(obj);
 			return null;
 		}
-
-		// Final result object — same contract as the claude family.
-		if (obj.type === "result") {
-			if (obj.is_error) return { kind: "error", text: String(obj.result ?? "unknown error") };
-			return obj.result ? { kind: "message", text: String(obj.result) } : null;
-		}
-
-		switch (obj.kind) {
-			case "message":
-				// Finalized assistant turn segment: text is the prose, reasoning the
-				// accumulated thinking. The standalone "text"/"reasoning" kinds are
-				// per-token deltas of this same content — mapping them too would flood
-				// the event log with single-token entries, so both are skipped.
-				if (obj.text) return { kind: "message", text: obj.text };
-				return obj.reasoning ? { kind: "reasoning", text: obj.reasoning } : null;
-			case "tool_dispatch": {
-				const t = obj.tool;
-				// Each call dispatches twice: a partial stub first, the full args
-				// (and diff) later. Only the finalized one carries signal.
-				if (!t || t.partial) return null;
-				return { kind: "tool", text: `${t.name ?? ""} ${String(t.args ?? "")}`.trim().slice(0, 200) };
-			}
-			case "tool_result": {
-				// Successes are noise; a failed call is worth surfacing.
-				const t = obj.tool;
-				if (t?.err) return { kind: "warning", text: `${t.name ?? "tool"} failed: ${t.err}` };
-				return null;
-			}
-			case "usage": {
-				const u = obj.usage;
-				if (!u) return null;
-				return {
-					kind: "usage",
-					text: `in=${u.promptTokens ?? 0} out=${u.completionTokens ?? 0} cached=${u.cacheHitTokens ?? 0}`,
-				};
-			}
-			case "retrying":
-				return { kind: "warning", text: `retry ${obj.retryAttempt ?? "?"}/${obj.retryMax ?? "?"}` };
-			case "notice":
-				return obj.level === "warn" && obj.text ? { kind: "warning", text: obj.text } : null;
-			default:
-				// text/reasoning (per-token deltas — see "message"), turn_started,
-				// stream_attempt, phase, tool_progress, turn_done, compaction_*,
-				// approval/ask requests, extension surfaces: no signal.
-				return null;
-		}
-	},
-};
+	} catch {
+		// fall through to shared non-result parser
+	}
+	return parseClaudeFamilyStreamLine(line);
+}
 
 export function qoderPermissionArgs(mode: Mode): string[] {
 	const permissionMode = mode === "readonly" ? "dont_ask" : mode === "write" ? "accept_edits" : "bypass_permissions";
@@ -950,12 +910,12 @@ export function qoderPermissionArgs(mode: Mode): string[] {
 
 function qoderEffectivePolicy(mode: Mode): string {
 	if (mode === "readonly") {
-		return "--permission-mode dont_ask (ask is denied) + --tools Read,Grep,Glob,WebSearch,WebFetch + --settings disableAllHooks; MCP servers disabled; Agent launches denied";
+		return "--permission-mode dont_ask (asks are denied, never auto-approved) + --tools Read,Grep,Glob,WebSearch,WebFetch + --settings disableAllHooks; MCP servers disabled; Agent launches denied";
 	}
 	if (mode === "write") {
-		return "--permission-mode accept_edits (in-directory edits auto-approved; every other permission request is refused, never auto-allowed); non-default modes require a trusted startup directory";
+		return "--permission-mode accept_edits (in-directory edits auto-approved; every other permission request is refused, never auto-allowed); headless -p/non-TTY cwd is auto-trusted and session init permissionMode is verified";
 	}
-	return "--permission-mode bypass_permissions (no sandbox); non-default modes require a trusted startup directory";
+	return "--permission-mode bypass_permissions (no sandbox); headless -p/non-TTY cwd is auto-trusted and session init permissionMode is verified";
 }
 
 const qoderAdapter: Adapter = {
@@ -973,15 +933,15 @@ const qoderAdapter: Adapter = {
 		steer: true,
 		followUp: true,
 		steerNote:
-			'documented stream-json priority "next" + shouldQuery false, injected at the next step boundary of the active turn, never an interrupt; ' +
-			"steering needs an announced stable qodercli >= 1.1.49 (our documented-SDK pairing baseline) and is otherwise refused with the reported version",
+			'stream-json priority "next" (step boundary of the active turn on qodercli >= 1.2.6 concurrent input pump), never "now" or an interrupt; ' +
+			"unstarted steers left at turn end are cancelled via cancel_async_message; steering needs a stable qodercli >= 1.2.6",
 	},
 	sessionPolicy: qoderEffectivePolicy,
 	enforcesReadOnly: true,
 	buildDispatch({ task, mode, model, effort }) {
 		const argv = ["-p", task, "--output-format", "stream-json", ...qoderPermissionArgs(mode)];
 		if (model) argv.push("--model", model);
-		if (effort) argv.push("--reasoning-effort", effort);
+		if (effort) argv.push("--reasoning-effort", qoderEffortArg(effort));
 		return {
 			argv,
 			promptArgIndex: 1,
@@ -994,11 +954,11 @@ const qoderAdapter: Adapter = {
 			effort: effortReceipt(
 				effort,
 				true,
-				"Passed to the target CLI as --reasoning-effort; Qoder's documented vocabulary is disabled|off|none|low|medium|high|xhigh|max (the extension's \"minimal\" is not offered).",
+				"Passed to the target CLI as --reasoning-effort (public \"off\" is normalized to Qoder's canonical token \"none\"; Qoder also accepts disabled/off aliases, minimal is not offered).",
 			),
 		};
 	},
-	parseEvent: parseClaudeFamilyStreamLine,
+	parseEvent: parseQoderStreamLine,
 };
 
 // ---------------------------------------------------------------------------
@@ -1006,10 +966,12 @@ const qoderAdapter: Adapter = {
 // headless one-shot adapter below is retained only for the uniform adapter
 // interface and internal tests.
 //
-// Production ACP facts, verified against dsh 0.2.1-rc.2:
+// Production ACP facts, verified against dsh 0.4.0-rc.1:
 //   - `dsh --profile acp` is standard ACP v1 over stdio;
 //   - session/new advertises configOptions model and reasoning_effort;
-//   - model and effort travel via session/set_config_option;
+//   - model and effort travel via session/set_config_option; reasoning_effort
+//     resolves exact-first from dshEffortCandidates and fails closed when none
+//     is advertised (pi-ai routes advertise off/low/medium/high/xhigh);
 //   - one prompt at a time is allowed and no steer method is advertised.
 //
 // Permission modes are carried in DSH_PERMISSION_MODE:
@@ -1049,7 +1011,7 @@ const dshAdapter: Adapter = {
 		"dsh's own sandbox enforces the tier; " +
 		(mode === "yolo"
 			? "the driver allows permission escalations, as this tier is full access)"
-			: "the driver denies session/request_permission escalations, so the sandbox boundary fails closed)"),
+			: "the driver selects the reject_once option for session/request_permission escalations, denying that sandbox escalation so the tier boundary fails closed while the turn continues)"),
 	enforcesReadOnly: true,
 	buildDispatch({ task, mode, model, effort }) {
 		// The overlay path is a pure function of the home directory — spelling it
@@ -1121,9 +1083,46 @@ const dshAdapter: Adapter = {
  *                                          this is harness-level enforcement)
  *   write/yolo -> no --tools flag           (full built-in tools; write and yolo
  *                                          are equivalent because bash is unrestricted)
- * `--no-extensions` is not optional hygiene: without it the child loads this very
- * extension and could dispatch grandchildren.
+ * `--no-extensions` remains the default so a child cannot dispatch grandchildren
+ * on its own. Callers can opt out (`noExtensions: false`) or pass explicit `-e`
+ * entries in write/yolo; readonly keeps the fixed built-in tool allowlist.
  */
+/**
+ * Stateful parser for pi's JSON event stream: an attempt that ends in
+ * `stopReason:"error"` may still be retried and recover. Hold the error until
+ * `agent_settled` so only a run that actually settles in error emits `error`.
+ */
+export function createPiEventParser(): (line: string) => AgentEvent | null {
+	let pendingError: string | undefined;
+	return (line: string): AgentEvent | null => {
+		let obj: any;
+		try {
+			obj = JSON.parse(line);
+		} catch {
+			return null;
+		}
+		if (!obj || typeof obj !== "object") return null;
+		if (obj.type === "agent_start" || obj.type === "turn_start") pendingError = undefined;
+		if (obj.type === "message_end" && obj.message?.role === "assistant") {
+			pendingError =
+				obj.message.stopReason === "error"
+					? typeof obj.message.errorMessage === "string" && obj.message.errorMessage
+						? obj.message.errorMessage
+						: "assistant response stopped with error"
+					: undefined;
+			if (obj.message.stopReason === "error") return null;
+		}
+		if (obj.type === "auto_retry_end" && obj.success === false) return null;
+		if (obj.type === "agent_settled") {
+			if (!pendingError) return null;
+			const text = pendingError.slice(0, 500);
+			pendingError = undefined;
+			return { kind: "error", text };
+		}
+		return piAdapter.parseEvent(line);
+	};
+}
+
 const piAdapter: Adapter = {
 	id: "pi",
 	bin: "pi",
@@ -1144,8 +1143,8 @@ const piAdapter: Adapter = {
 		steerNote: "steer command; delivered after the current tool calls finish, before the next model call",
 	},
 	enforcesReadOnly: true,
-	buildDispatch({ task, mode, model, effort }) {
-		const argv = ["--mode", "json", "--no-session", "--no-extensions"];
+	buildDispatch({ task, mode, model, effort, extensions, noExtensions }) {
+		const argv = ["--mode", "json", "--no-session", ...piExtensionFlags({ extensions, noExtensions })];
 		const readOnly = mode === "readonly";
 		if (readOnly) argv.push("--tools", "read,grep,find,ls");
 		if (model) argv.push("--model", model);
@@ -1155,9 +1154,9 @@ const piAdapter: Adapter = {
 			argv,
 			promptArgIndex: argv.length - 1,
 			cwdForwardedToCli: false,
-			effectivePolicy: readOnly
+			effectivePolicy: (readOnly
 				? "--tools read,grep,find,ls (edit/write/bash never registered)"
-				: "full built-in tools; pi has no sandbox (write and yolo are equivalent)",
+				: "full built-in tools; pi has no sandbox (write and yolo are equivalent)") + piExtensionPolicySuffix({ extensions, noExtensions }),
 			readOnlyEnforcement: readOnly ? "harness-enforced" : "not-applicable",
 			model: model
 				? {
@@ -1169,10 +1168,11 @@ const piAdapter: Adapter = {
 			effort: effortReceipt(
 				effort,
 				true,
-				"Passed to the child pi as --thinking; if the model parameter also carries a :<thinking> suffix, both are forwarded and pi's CLI resolves precedence.",
+				"Passed to the child pi as --thinking (clamped to the model's thinkingLevelMap when unsupported; persistent sessions warn on clamp). If model also carries :<thinking>, both are passed.",
 			),
 		};
 	},
+	createEventParser: createPiEventParser,
 	parseEvent(line) {
 		let obj: any;
 		try {
@@ -1263,13 +1263,91 @@ const piAdapter: Adapter = {
 
 // ---------------------------------------------------------------------------
 
+/**
+ * Effective policy of a persistent claude stream-json session, which pairs
+ * the CLI permission mode with `--permission-prompts host`: residual host
+ * prompts are answered by the driver, not shown to a human.
+ */
+export function claudeSessionPolicy(mode: Mode): string {
+	if (mode === "readonly") {
+		return "persistent claude stream-json: --permission-mode dontAsk with --permission-prompts host. The CLI itself denies unapproved tools and skips can_use_tool callbacks; permissions.allow rules, read-only Bash auto-approval and configured hooks still apply, and the driver's can_use_tool deny is only a backstop.";
+	}
+	if (mode === "write") {
+		return "persistent claude stream-json: --permission-mode acceptEdits with --permission-prompts host. File edits auto-approve in the CLI and every residual can_use_tool prompt reaching the driver is auto-allowed (broader than acceptEdits alone); deny rules and hooks still bind.";
+	}
+	return "persistent claude stream-json: --permission-mode bypassPermissions with --permission-prompts host. Permission checks are bypassed in the CLI and any residual host can_use_tool prompts (for example explicit ask rules or safety checks) are auto-allowed by the driver.";
+}
+
+const CODEBUDDY_ONESHOT_EFFORT_OFF_REFUSAL =
+	'codebuddy one-shot passes effort as --effort <minimal|low|medium|high|xhigh|max>, and the CLI silently ignores "--effort off" ' +
+	"(verified 2.192.0). Thinking-off is applied over the persistent ACP session as session/set_config_option thought_level=disabled " +
+	"when the selected model advertises it. Drop effort or run codebuddy over its persistent session.";
+
+function codebuddySessionPolicy(mode: Mode): string {
+	if (mode === "readonly") {
+		return (
+			"CodeBuddy ACP readonly: --permission-mode dontAsk + --settings allow/deny rules (write tools, PowerShell and Agent/Task/DelegateTool denied) " +
+			"+ PreToolUse read-only Bash hook (dontAsk and hook denies are silent tool refusals that keep the turn alive; Bash hook allows are heuristic " +
+			"best-effort, not an OS sandbox; driver selects reject on stray permission asks, which denies and cancels that prompt turn on CLI stdio)"
+		);
+	}
+	if (mode === "write") {
+		return (
+			"CodeBuddy ACP write: --permission-mode acceptEdits + driver allows residual permission asks with allow_once. " +
+			"Not a workspace-write boundary: acceptEdits auto-approves Edit tools without a directory check, and Bash asks are driver-allowed."
+		);
+	}
+	return (
+		"CodeBuddy ACP yolo: --permission-mode fullAccess (session mode=fullAccess, skips permission and dangerous-command prompts; " +
+		"permissions.deny still highest priority). Steer uses session/steer with contentBlocks."
+	);
+}
+
+const codebuddyBase = claudeFamily(
+	"codebuddy",
+	"codebuddy",
+	"Tencent CodeBuddy",
+	"Fast repository explorer that leans toward codebase understanding and locating feature modules, " +
+		"but is a full execution agent too: all tiers open, yolo by default (fullAccess over ACP, bypassPermissions one-shot).",
+	// Session path supports off via thought_level=disabled when the selected model advertises it;
+	// one-shot --effort off is refused in buildDispatch below.
+	EFFORT_LEVELS,
+	"stream-json",
+	"bypassPermissions",
+	undefined,
+	{
+		steer: true,
+		followUp: true,
+		steerNote:
+			"session/steer RPC with contentBlocks: steered:true queues guidance into the active turn for the next model step boundary (not confirmed applied); steered:false is not applied",
+	},
+	buildReadonlySettings,
+	false,
+	"best-effort",
+);
+
+const codebuddyAdapter: Adapter = {
+	...codebuddyBase,
+	sessionPolicy: codebuddySessionPolicy,
+	buildDispatch(input) {
+		const dispatch = codebuddyBase.buildDispatch(input);
+		if (input.effort !== "off") return dispatch;
+		return {
+			...dispatch,
+			argv: dispatch.argv.filter((token, index, all) => token !== "--effort" && all[index - 1] !== "--effort"),
+			effort: effortReceipt(input.effort, false, `NOT forwarded on one-shot: ${CODEBUDDY_ONESHOT_EFFORT_OFF_REFUSAL}`),
+			refusal: CODEBUDDY_ONESHOT_EFFORT_OFF_REFUSAL,
+		};
+	},
+};
+
 export const ADAPTERS: Record<AgentId, Adapter> = {
 	codex: codexFamily(
 		"codex",
 		"codex",
 		"OpenAI",
 		"Primary workhorse for code writing and task execution. Runs unsandboxed (yolo) by default, which real implementation work usually requires.",
-		// `codex app-server` (experimental; verified 0.153.4) takes the same
+		// `codex app-server` (experimental; verified 0.180.0) takes the same
 		// ReasoningEffort vocabulary and also spells "off" as "none".
 		{
 			steer: true,
@@ -1279,66 +1357,39 @@ export const ADAPTERS: Record<AgentId, Adapter> = {
 	),
 	pi: piAdapter,
 	kimi: kimiAdapter,
-	codebuddy: claudeFamily(
-		"codebuddy",
-		"codebuddy",
-		"Tencent CodeBuddy",
-		"Fast repository explorer that leans toward codebase understanding and locating feature modules, " +
-			"but is a full execution agent too: all tiers open, yolo (bypassPermissions) by default like codex.",
-		["minimal", "low", "medium", "high", "xhigh", "max"],
-		// stream-json: the json format is pretty-printed multi-line and defeats
-		// line-framed parsing (the lost-answer bug fixed on 2026-08-17).
-		"stream-json",
-		"bypassPermissions",
-		undefined,
-		// `codebuddy --acp` (verified 2.147.0): --permission-mode, --model and
-		// --effort are all accepted alongside --acp. Steering is a second
-		// session/prompt while the turn is active; it lands at the next model
-		// step boundary, or becomes a follow-up if the turn is inside one long
-		// tool call.
-		{
-			steer: true,
-			followUp: true,
-			steerNote: "second session/prompt on the active session; injected at the next model step boundary",
-		},
-		// Readonly maps to default mode + runtime-built --settings (silent deny
-		// rules + Bash hook) instead of plan mode, whose auto-rejected permission
-		// requests cancel an ACP turn outright.
-		buildReadonlySettings,
-	),
-	claude: claudeFamily(
-		"claude",
-		"claude",
-		"Anthropic",
-		"Full coding agent on the Claude Code CLI, driven over stream-json with steer/follow-up like codebuddy: all tiers open, " +
-			"yolo default. Shares pi's own gateway, so no model diversity.",
-		["low", "medium", "high", "xhigh", "max"],
-		"stream-json",
-		// claude-family supports bypassPermissions for yolo mode
-		"bypassPermissions",
-		// Callable, but nothing here has met a real claude endpoint yet: the
-		// stream-json session work is fixture-tested only, so the tool output
-		// carries that caveat until a live run retires it.
-		"unverified against a real endpoint; fixture-tested only",
-		// Claude-family supports persistent sessions via stream-json channel;
-		// initialize handshake + system/init + can_use_tool control requests +
-		// user message frames with uuid for steering. Verified against official
-		// docs that describe --input-format stream-json contract.
-		{
-			steer: true,
-			followUp: true,
-			steerNote: "LF-framed user messages with uuid; sent as priority next / shouldQuery false at next step boundary when active turn detected",
-		},
-		undefined, // no readonlySettings for claude
-		true, // use stream-json mapping
-		// readonly is bounded by the CLI itself: under dontAsk claude denies
-		// every tool the user has not pre-approved, so the driver's
-		// can_use_tool deny is a backstop the CLI preempts, not the enforcer.
-		// User permissions.allow rules and claude's read-only Bash heuristics
-		// still apply under dontAsk (see docs/adapters.md).
-		"cli-mode",
-	),
-	reasonix: reasonixAdapter,
+	codebuddy: codebuddyAdapter,
+	claude: {
+		...claudeFamily(
+			"claude",
+			"claude",
+			"Anthropic",
+			"Full coding agent on the Claude Code CLI, driven over stream-json with steer/follow-up like codebuddy: all tiers open, " +
+				"yolo default. Shares pi's own gateway, so no model diversity.",
+			["low", "medium", "high", "xhigh", "max"],
+			"stream-json",
+			// claude-family supports bypassPermissions for yolo mode
+			"bypassPermissions",
+			// Statically aligned with Claude Code 2.1.358 / SDK 0.3.358 and
+			// fixture-tested only; no real claude endpoint was executed.
+			"not live-tested; fixture-tested only (protocol statically aligned with Claude Code 2.1.358 / SDK 0.3.358)",
+			{
+				steer: true,
+				followUp: true,
+				steerNote:
+					"LF-framed user messages with uuid; sent as priority next / shouldQuery false to fold into the active turn's tool loop at the next step boundary, " +
+					"or miss (stay queued as context for a later turn) when it misses the active loop; never starts a turn and is not confirmed applied",
+			},
+			undefined, // no readonlySettings for claude
+			true, // use stream-json mapping
+			// readonly is bounded by the CLI itself: under dontAsk claude denies
+			// every tool the user has not pre-approved, so the driver's
+			// can_use_tool deny is a backstop the CLI preempts, not the enforcer.
+			// User permissions.allow rules and claude's read-only Bash heuristics
+			// still apply under dontAsk (see docs/adapters.md).
+			"cli-mode",
+		),
+		sessionPolicy: claudeSessionPolicy,
+	},
 	qoder: qoderAdapter,
 	dsh: dshAdapter,
 };

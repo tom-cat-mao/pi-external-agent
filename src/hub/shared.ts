@@ -205,6 +205,9 @@ export interface DispatchExtras {
 	requestedModel?: string;
 	/** Caller's raw prompt before template wrapping, used for the fleet task brief. */
 	brief?: string;
+	/** pi-only extension options (`-e` entries and whether `--no-extensions` is omitted). */
+	extensions?: string[];
+	noExtensions?: boolean;
 }
 
 export interface TaskSnapshot {
@@ -473,10 +476,12 @@ export function enforcementDisplay(receipt: DispatchReceipt): string {
 	switch (receipt.readOnlyEnforcement) {
 		case "harness-enforced":
 			return "harness-enforced";
+		case "best-effort":
+			return "best-effort (settings deny rules + read-only Bash hook heuristic; not an OS sandbox)";
 		case "cli-mode":
 			return "cli-mode (dontAsk denies everything not pre-approved)";
 		case "driver-rejected-prompts":
-			return "driver-rejected prompts (confines only ≤1.38.7; fail-open from 1.38.8)";
+			return "driver-rejected prompts (no tier pinned by target harness)";
 		case "plan-mode-guard":
 			return "plan-mode guard (Write/Edit vetoed) + driver-rejected prompts (fail-closed backstop)";
 		case "not-enforced":
@@ -491,8 +496,7 @@ export function enforcementDisplay(receipt: DispatchReceipt): string {
  * declaration rather than a generic capability flag: drivers that hand the
  * tier to the target harness (sandbox, tool allowlist, settings rules) report
  * harness-enforced, claude reports the dontAsk CLI mode that preempts its
- * driver's permission callback, and reasonix reports the driver rejecting ACP
- * permission prompts. None of these is a claim the caller has to take on
+ * driver's permission callback. None of these is a claim the caller has to take on
  * faith: docs/adapters.md states what each one rests on.
  */
 export function sessionReadOnlyEnforcement(agent: AgentId, mode: Mode): AdapterDispatch["readOnlyEnforcement"] {
@@ -522,7 +526,9 @@ export function dispatchSummary(receipt: DispatchReceipt, taskId?: string): stri
 	const canSteer = ADAPTERS[receipt.agent]?.session?.steer === true;
 	const steeringSupport = receipt.agent === "qoder"
 		? "follow-up; steering subject to CLI compatibility"
-		: canSteer ? "steer + follow-up" : "follow-up only";
+		: receipt.agent === "kimi"
+			? "follow-up; steering when session advertises _meta.steering.supported"
+			: canSteer ? "steer + follow-up" : "follow-up only";
 	const lines = [
 		`provider: ${escapeTerminalControls(receipt.provider)}`,
 		`transport: ${persistent ? `persistent session (${steeringSupport})` : "one-shot process"}`,

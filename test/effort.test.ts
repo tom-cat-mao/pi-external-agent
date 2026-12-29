@@ -16,12 +16,11 @@ import { chmodSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from 
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { ADAPTERS, AGENT_IDS } from "../src/adapters.ts";
-import { SESSION_DRIVERS } from "../src/drivers/index.ts";
+import { SESSION_DRIVERS, codebuddyEffortToken, codebuddyModeId } from "../src/drivers/index.ts";
+import { effortSessionNote, modelSessionNote } from "../src/hub/registry.ts";
 import type { AgentId, Effort } from "../src/adapters.ts";
 
 function effortPayload(argv: string[]): string | undefined {
-	const cIndex = argv.indexOf("-c");
-	if (cIndex !== -1 && argv[cIndex + 1]?.startsWith("model_reasoning_effort=")) return argv[cIndex + 1];
 	for (const flag of ["--effort", "--thinking", "--reasoning-effort"]) {
 		const index = argv.indexOf(flag);
 		if (index !== -1) return argv[index + 1];
@@ -102,11 +101,10 @@ test("one-shot: omitting effort adds no effort argument and invents no default",
 });
 
 const ONESHOT_FORWARD: Array<{ id: AgentId; level: Effort; payload: string }> = [
-	{ id: "codex", level: "high", payload: `model_reasoning_effort="high"` },
+	{ id: "codex", level: "high", payload: "high" },
 	{ id: "pi", level: "low", payload: "low" },
 	{ id: "codebuddy", level: "xhigh", payload: "xhigh" },
 	{ id: "claude", level: "max", payload: "max" },
-	{ id: "reasonix", level: "medium", payload: "high" },
 ];
 
 test("one-shot: explicitly supplied effort is forwarded with the adapter's mapping", () => {
@@ -121,11 +119,9 @@ test("one-shot: explicitly supplied effort is forwarded with the adapter's mappi
 
 test("one-shot: off is an explicit override, not the same as omitting effort", () => {
 	const codex = ADAPTERS.codex.buildDispatch({ task: "t", cwd: "/tmp", mode: "yolo", effort: "off" });
-	assert.equal(effortPayload(codex.argv), `model_reasoning_effort="none"`);
+	assert.equal(effortPayload(codex.argv), "none");
 	const pi = ADAPTERS.pi.buildDispatch({ task: "t", cwd: "/tmp", mode: "yolo", effort: "off" });
 	assert.equal(effortPayload(pi.argv), "off");
-	const reasonix = ADAPTERS.reasonix.buildDispatch({ task: "t", cwd: "/tmp", mode: "yolo", effort: "off" });
-	assert.equal(effortPayload(reasonix.argv), "disabled");
 });
 
 test("one-shot kimi: effort is never forwarded — the print spelling refuses it instead", () => {
@@ -143,16 +139,27 @@ test("persistent pi rpc: omitted effort adds no --thinking; explicit level is fo
 	assert.equal(effortPayload(driver.buildArgv({ task: "t", cwd: "/tmp", mode: "yolo", effort: "off" })), "off");
 });
 
-test("persistent codebuddy ACP: omitted effort adds no --effort; explicit level is forwarded", () => {
-	const driver = SESSION_DRIVERS.codebuddy!();
-	assert.equal(effortPayload(driver.buildArgv({ task: "t", cwd: "/tmp", mode: "yolo" })), undefined);
-	assert.equal(effortPayload(driver.buildArgv({ task: "t", cwd: "/tmp", mode: "yolo", effort: "high" })), "high");
+test("one-shot codebuddy: effort off is refused because CLI ignores --effort off", () => {
+	const dispatch = ADAPTERS.codebuddy.buildDispatch({ task: "t", cwd: "/tmp", mode: "yolo", effort: "off" });
+	assert.equal(effortPayload(dispatch.argv), undefined);
+	assert.equal(dispatch.effort.forwarded, false);
+	assert.match(dispatch.refusal ?? "", /thought_level=disabled/);
+	assert.ok(ADAPTERS.codebuddy.supportedEfforts?.includes("off"));
 });
 
-test("persistent reasonix ACP: effort is never forwarded, requested or not", () => {
-	const driver = SESSION_DRIVERS.reasonix!();
+test("persistent codebuddy ACP: effort is never in argv (sent via session thought_level)", () => {
+	const driver = SESSION_DRIVERS.codebuddy!();
 	assert.equal(effortPayload(driver.buildArgv({ task: "t", cwd: "/tmp", mode: "yolo" })), undefined);
 	assert.equal(effortPayload(driver.buildArgv({ task: "t", cwd: "/tmp", mode: "yolo", effort: "high" })), undefined);
+	assert.equal(effortPayload(driver.buildArgv({ task: "t", cwd: "/tmp", mode: "yolo", effort: "off" })), undefined);
+	assert.equal(codebuddyEffortToken("off"), "disabled");
+	assert.equal(codebuddyEffortToken("minimal"), "minimal");
+	assert.equal(codebuddyModeId("readonly"), "dontAsk");
+	assert.equal(codebuddyModeId("write"), "acceptEdits");
+	assert.equal(codebuddyModeId("yolo"), "fullAccess");
+	assert.match(effortSessionNote("codebuddy", "off"), /thought_level=disabled/);
+	assert.match(effortSessionNote("codebuddy", "off"), /session start fails/);
+	assert.match(modelSessionNote("codebuddy", "m1"), /session\/set_config_option model=m1/);
 });
 
 const CODEX_MOCK = `#!/usr/bin/env node
@@ -170,7 +177,9 @@ process.stdin.on("data", (chunk) => {
     if (msg.method === "initialize") {
       process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: {} }) + "\\n");
     } else if (msg.method === "thread/start") {
-      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { thread: { id: "thread-1" } } }) + "\\n");
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { thread: { id: "thread-1", model: "gpt-mock" } } }) + "\\n");
+    } else if (msg.method === "model/list") {
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { data: [{ id: "gpt-mock", model: "gpt-mock", supportedReasoningEfforts: [{ reasoningEffort: "none" }, { reasoningEffort: "high" }] }], nextCursor: null } }) + "\\n");
     } else if (msg.method === "turn/start") {
       if (process.env.EFFORT_CAPTURE_FILE) fs.appendFileSync(process.env.EFFORT_CAPTURE_FILE, JSON.stringify(msg.params) + "\\n");
       process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { turn: { id: "turn-1" } } }) + "\\n");

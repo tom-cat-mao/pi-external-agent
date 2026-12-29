@@ -1,0 +1,32 @@
+# Qoder 1.2.7 stream-json channel realignment
+
+## Problem
+
+Current Qoder persistent sessions fail completely on installed `qodercli` 1.2.7: driver sends an `initialize` control request that `HeadlessSession` rejects (`unsupported_request` error, which `failBoot` turns into session start failure), and even without that it waits for `system/init` before sending the first user message while 1.2.7's `system/init` is lazy (emitted only during session init triggered by the first user message), which deadlocks until timeout. Additional protocol facts from decoded 1.2.7 bundles and official docs: `-p --input-format stream-json` runs a concurrent input/control pump only from 1.2.6 (1.2.0–1.2.5 read stdin sequentially and ignore non-user lines until turn end; the 1.1.49 SDK-worker channel is removed in 1.2.7); `system/init` reports camelCase `permissionMode`; the headless pump drops `shouldQuery` on user frames (so a late `priority:"next"` steer after last drain would run as a new turn); AgentLoop `threadMessage` lifecycle frames (`started`/`completed`) reach stdout as `command_lifecycle` with `command_uuid` equal to our user message `uuid`, while host `emitLifecycle` `queued` events are dropped by `hTt.handle` (so `started` can arrive without a preceding `queued`); `result` failures carry `errors[]` with no `result`, add `error_max_structured_output_retries`, can return `success` with `is_error:true` for pre-init auth, zero out `usage` token counts unless internal flags expose them, hardcode `total_cost_usd: 0` and `modelUsage.contextWindow: 0`; effort CLI option passes raw string so `off` is not in canonical `none|low|medium|high|xhigh|max`. `cancel_async_message` reads snake_case `message_uuid` and replies `{cancelled:boolean}`; `interrupt` with `cancel_queued:true` replies `{still_queued:[],cancelled:[...]}`.
+
+## Decision
+
+Update Qoder only (leave Claude's `ClaudeStreamJsonDriver` and shared `claudeResultEvent`/`parseClaudeFamilyStreamLine` untouched):
+- Remove `initialize` request and `initializeVersion` tracking. Start validates argv/mode/effort locally, spawns, marks active and sends first user message immediately; `awaitInit` resolves on matching `system/init` with `booting` held until `start()` post-await continuation. Verify `obj.permissionMode` against expected camelCase mode per tier and fail closed (kill child, reject `start()` or fail turn) on mismatch. Suppress pre-init synthetic auth error events (`model === "<synthetic>"` / `isApiErrorMessage` and `lTt` `is_error:true` result during boot) and reject `start()` with auth message instead of fake `done` or partial failure settle.
+- Add Qoder-specific `parseQoderStreamLine`/`qoderResultEvent`/`qoderResultUsage` and full `isTerminalResult` (all 4 error subtypes + `is_error:true` + success-with-string-result or `is_error:true`, require string `subtype`) and Qoder-only `handleResult` failure classification (`is_error === true || QODER_ERROR_SUBTYPES.has(subtype) || event?.kind === "error"`), never emit `costUsd` from Qoder result (`total_cost_usd` is 0; ignore non-zero non-standard fields safely) or fake `contextWindow`. Use Qoder-only parser on `qoderAdapter.parseEvent` and inside `QoderStreamJsonDriver`.
+- Effort: `qoderEffortArg` maps public `off` to wire `none` (and passes `low`..`max` unchanged; refuses `minimal`/unknown locally). `qoderAdapter.supportedEfforts` stays `["off","low","medium","high","xhigh","max"]`; `buildDispatch` and `QoderStreamJsonDriver.buildArgv` use `qoderEffortArg` (`--reasoning-effort none` for `off`).
+- Steering gate baseline raised from `1.1.49` to `1.2.6` (`QODER_STEER_BASELINE`/`_PARTS` and `QODER_STEER_REFUSAL` mention verified concurrent `-p` channel minimum and `system/init` `qodercli_version` source). Steer tracks `steers: Map<string, {started:boolean}>` (`started` false initially), updates on `command_lifecycle` (`started` marks true, `completed` deletes, `discarded`/`cancelled` warns unless `cancelRequested` and deletes), and calls `cancelUnstartedSteers()` via `cancel_async_message` (`message_uuid`) at turn settle and before next `followUp`. Receipt text states queued at next step boundary, never confirmed applied, with late-unstarted cancellation where supported.
+- `cancel()` sends `interrupt` with `cancel_queued: true` (`interrupt_cancel_queued_v1` is advertised in stream-json `system/init.capabilities`); cancel during boot kills child process so lazy-init turn cannot run. Inbound missing-`request_id` `can_use_tool` during boot fails boot.
+
+## Alternatives considered
+
+1. Keep sending `initialize` but tolerate its error response and still wait for `system/init` before first prompt.
+   Strongest reason: minimal diff to existing handshake code.
+   Why rejected: `system/init` is lazy and only emitted AFTER the first user message, so waiting for `system/init` before sending the first prompt deadlocks unconditionally on 1.2.7 regardless of `initialize` handling.
+
+2. Drop steering for Qoder because `shouldQuery` is stripped by headless pump.
+   Strongest reason: without `shouldQuery` a steer has weaker guarantees.
+   Why rejected: `priority:"next"` messages ARE consumed from command queue and injected at active step boundaries with queue entries marked consumed; pairing tracking with `cancel_async_message` cleanup at settle/next follow-up prevents late steers from starting extra turns while keeping genuine mid-turn steering working on 1.2.7.
+
+3. Keep `1.1.49` steering gate.
+   Strongest reason: avoids changing documented version numbers.
+   Why rejected: verified unpacked 1.2.0–1.2.5 bundles use sequential stdin loop that never reads steer/interrupt frames during a turn; reporting steer accepted on those versions would strand guidance and interrupt until after turn finishes. Only 1.2.6+ has the concurrent pump this channel runs on.
+
+## Consequences
+
+Qoder persistent sessions work on 1.2.7 (and compatible 1.2.6+ stream-json channels); unsupported or spoofed `permissionMode` fails closed before work continues. Pre-init auth failures fail session start cleanly with real auth text. `minimal` effort is refused locally rather than silently dropped to default; `off` is sent as canonical `none`. Cost meter never gets fake zero entries for Qoder. Steering requires `qodercli` ≥ 1.2.6 announced in `system/init` (current latest 1.2.7 satisfies it); docs, skill and README state `1.2.6`. Unit tests use 1.2.7 lazy-init mock (`system/init` after first user message, camelCase `permissionMode`, no `initialize` handler) and full suite passes.

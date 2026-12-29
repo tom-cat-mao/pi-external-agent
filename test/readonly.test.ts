@@ -1,6 +1,6 @@
 /**
- * Regression tests for the codebuddy readonly mapping (default mode +
- * runtime-built --settings allow/deny rules + PreToolUse Bash hook), the
+ * Regression tests for the codebuddy readonly mapping (ACP dontAsk mode /
+ * one-shot default mode + runtime-built --settings rules + PreToolUse Bash hook), the
  * claude stream-json readonly mapping, and the enforcement label every
  * readonly receipt carries — the enforcer differs per CLI, so the label has to
  * name the real one.
@@ -36,8 +36,18 @@ function runBashHook(command: string): any {
 
 test("buildReadonlySettings: allow/deny rules + Bash hook path", () => {
 	const settings = JSON.parse(buildReadonlySettings());
-	assert.deepEqual(settings.permissions.allow, ["Read", "Grep", "Glob", "LS", "WebSearch", "WebFetch"]);
-	assert.deepEqual(settings.permissions.deny, ["Edit", "Write", "MultiEdit", "NotebookEdit"]);
+	assert.deepEqual(settings.permissions.allow, ["Read", "Grep", "Glob", "NotebookRead", "WebSearch", "WebFetch"]);
+	assert.deepEqual(settings.permissions.deny, [
+		"Edit",
+		"Write",
+		"MultiEdit",
+		"NotebookEdit",
+		"NotebookWrite",
+		"PowerShell",
+		"Agent",
+		"Task",
+		"DelegateTool",
+	]);
 	const hook = settings.hooks.PreToolUse[0];
 	assert.equal(hook.matcher, "Bash");
 	assert.match(hook.hooks[0].command, /^node '/);
@@ -55,6 +65,7 @@ test("one-shot codebuddy: readonly -> default + --settings; write/yolo unchanged
 	assert.notEqual(s, -1);
 	assert.equal(JSON.parse(ro.argv[s + 1]).permissions.deny.length > 0, true);
 	assert.match(ro.effectivePolicy ?? "", /--settings/);
+	assert.equal(ro.readOnlyEnforcement, "best-effort");
 
 	const write = ADAPTERS.codebuddy.buildDispatch({ task: "t", cwd: "/tmp", mode: "write" });
 	assert.equal(write.argv[write.argv.indexOf("--permission-mode") + 1], "acceptEdits");
@@ -73,16 +84,10 @@ test("claude persistent session: readonly -> dontAsk with stream-json", () => {
 });
 
 test("readonly enforcement labels name the real enforcer", () => {
-	// Not every CLI hands the tier to its own permission layer, so rounding
-	// everything to "harness-enforced" would claim a boundary that is not there:
-	// claude's dontAsk mode denies inside the CLI (no can_use_tool is raised),
-	// reasonix's ACP session pins no tier at all — the driver rejecting
-	// permission prompts is all that is left — and kimi's readonly stands on two
-	// named layers, its plan-mode guard and the same driver backstop.
 	assert.equal(sessionReadOnlyEnforcement("claude", "readonly"), "cli-mode");
-	assert.equal(sessionReadOnlyEnforcement("reasonix", "readonly"), "driver-rejected-prompts");
 	assert.equal(sessionReadOnlyEnforcement("kimi", "readonly"), "plan-mode-guard");
-	for (const agent of ["codex", "pi", "codebuddy", "qoder", "dsh"] as const) {
+	assert.equal(sessionReadOnlyEnforcement("codebuddy", "readonly"), "best-effort");
+	for (const agent of ["codex", "pi", "qoder", "dsh"] as const) {
 		assert.equal(sessionReadOnlyEnforcement(agent, "readonly"), "harness-enforced", agent);
 	}
 	for (const agent of AGENT_IDS) {
@@ -97,13 +102,23 @@ test("enforcement labels reach the receipt and expand to what the caller reads",
 	assert.equal(claude?.readOnlyEnforcement, "cli-mode");
 	assert.match(enforcementDisplay(claude!), /cli-mode \(dontAsk denies everything not pre-approved\)/);
 
-	const reasonix = receiptFromStartArgs({ agent: "reasonix", task: "audit", mode: "readonly", cwd: "/tmp" }, "/tmp");
-	assert.equal(reasonix?.readOnlyEnforcement, "driver-rejected-prompts");
-	assert.match(enforcementDisplay(reasonix!), /confines only ≤1\.38\.7; fail-open from 1\.38\.8/);
-
 	const kimi = receiptFromStartArgs({ agent: "kimi", task: "audit", mode: "readonly", cwd: "/tmp" }, "/tmp");
 	assert.equal(kimi?.readOnlyEnforcement, "plan-mode-guard");
 	assert.match(enforcementDisplay(kimi!), /plan-mode guard \(Write\/Edit vetoed\) \+ driver-rejected prompts/);
+
+	const cb = receiptFromStartArgs({ agent: "codebuddy", task: "audit", mode: "readonly", cwd: "/tmp" }, "/tmp");
+	assert.equal(cb?.readOnlyEnforcement, "best-effort");
+	assert.match(enforcementDisplay(cb!), /best-effort .*not an OS sandbox/);
+	assert.match(cb?.effectivePolicy ?? "", /dontAsk/);
+	assert.doesNotMatch(cb?.effectivePolicy ?? "", /session\/steer RPC with contentBlocks/);
+	for (const [mode, needle] of [["write", "allow_once"], ["yolo", "fullAccess"]] as const) {
+		const r = receiptFromStartArgs({ agent: "codebuddy", task: "audit", mode, cwd: "/tmp" }, "/tmp");
+		assert.equal(r?.readOnlyEnforcement, "not-applicable");
+		assert.match(r?.effectivePolicy ?? "", new RegExp(needle));
+	}
+
+	const legacy = { ...claude!, readOnlyEnforcement: "driver-rejected-prompts" as const };
+	assert.match(enforcementDisplay(legacy), /^driver-rejected prompts \(no tier pinned by target harness\)$/);
 });
 
 test("kimi: the one-shot spelling is yolo-only, and the ACP session carries the real tiers", () => {
@@ -142,13 +157,13 @@ test("kimi: the one-shot spelling is yolo-only, and the ACP session carries the 
 	assert.equal(ADAPTERS.kimi.parseEvent("plain tool echo"), null);
 });
 
-test("ACP codebuddy driver: readonly -> default + --settings; write/yolo unchanged", () => {
+test("ACP codebuddy driver: readonly -> dontAsk + --settings; write -> acceptEdits; yolo -> fullAccess", () => {
 	const driver = SESSION_DRIVERS.codebuddy!();
-	const base = (mode: any) => (driver as any).buildArgv({ task: "t", cwd: "/tmp", mode });
+	const base = (mode: any) => driver.buildArgv({ task: "t", cwd: "/tmp", mode });
 	const ro = base("readonly");
 	assert.equal(ro[0], "--acp");
 	assert.equal(ro[1], "--permission-mode");
-	assert.equal(ro[2], "default");
+	assert.equal(ro[2], "dontAsk");
 	assert.equal(ro[3], "--settings");
 	assert.equal(JSON.parse(ro[4]).hooks.PreToolUse.length, 1);
 
@@ -157,7 +172,11 @@ test("ACP codebuddy driver: readonly -> default + --settings; write/yolo unchang
 	assert.equal(write.includes("--settings"), false);
 
 	const yolo = base("yolo");
-	assert.deepEqual(yolo.slice(1, 3), ["--permission-mode", "bypassPermissions"]);
+	assert.deepEqual(yolo.slice(1, 3), ["--permission-mode", "fullAccess"]);
+	for (const argv of [ro, write, yolo]) {
+		assert.equal(argv.includes("--effort"), false);
+		assert.equal(argv.includes("--model"), false);
+	}
 });
 
 test("hook: read tools allowed, write tools denied", () => {
@@ -174,8 +193,48 @@ test("hook: bash allow-list", () => {
 	assert.equal(runBashHook("grep -rn foo ."), "allow");
 	assert.equal(runBashHook("git status"), "allow");
 	assert.equal(runBashHook("git log --oneline -5"), "allow");
-	assert.equal(runBashHook("node script.js --flag"), "allow");
 	assert.equal(runBashHook("cat a.txt && head b.txt"), "allow");
+	assert.equal(runBashHook("rg -n TODO src"), "allow");
+	assert.equal(runBashHook("git diff --stat"), "allow");
+	assert.equal(runBashHook("git branch --list"), "allow");
+	assert.equal(runBashHook("find . -name '*.ts' -maxdepth 2"), "allow");
+});
+
+test("hook: bash denies interpreters, exec flags, wrappers, overrides and write flags", () => {
+	const denied = [
+		"node script.js --flag",
+		'node -p "require(\'fs\').writeFileSync(\'x\',\'\')"',
+		"python3 script.py",
+		"npm test",
+		"npx tsc",
+		"tsc",
+		"gh pr create",
+		"sed -i.bak s/a/b/ f",
+		"awk '{system (\"touch x\")}' f",
+		"env node -p 1",
+		"git branch newbranch",
+		'git -c alias.s="!touch /tmp/pwn" s',
+		"git diff --output=/tmp/x",
+		"sort -o /tmp/out /tmp/in",
+		"find . -fprint /tmp/out",
+		"uniq a b",
+		"ls\nnode script.js",
+		"ls &&",
+		"ls &",
+		"rg --pre /bin/sh foo",
+		"rg --pre=cat foo",
+		"grep -exec cat {} \\; file",
+		"grep --exec=cat foo",
+		"sudo ls",
+		"timeout 5 ls",
+		"nice ls",
+		"codebuddy --settings /tmp/x",
+		"ls --settings=/tmp/x",
+		"cat .codebuddy/settings.json",
+	];
+	for (const command of denied) {
+		assert.equal(runBashHook(command), "deny", command);
+	}
 });
 
 test("hook: bash denies writes, redirects, substitution, inline code", () => {

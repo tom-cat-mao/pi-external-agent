@@ -8,6 +8,9 @@
  * "unknown" and "reported zero" never collapse into each other. The
  * claude-family adapters are the ones that self-report a cost today
  * (`total_cost_usd`); for every other CLI `costUsd` is simply absent.
+ * Claude's persistent stream-json driver reports per-turn cost deltas
+ * computed from the CLI's cumulative `total_cost_usd` running total, not
+ * the raw running total on each turn's result record.
  *
  * Pure module: no pi imports, no I/O, no timers. Wiring into the hub (dispatch
  * time, settle time, the stats command) belongs to the hub (hub/registry.ts; the stats command in index.ts).

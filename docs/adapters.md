@@ -2,16 +2,15 @@
 
 Generated from `ADAPTERS`; update both.
 
-All eight share one dispatch path; omitted mode uses the default, out-of-range is refused.
+All seven share one dispatch path; omitted mode uses the default, out-of-range is refused.
 
 | Agent | Provider (`bin`) | Default | Modes | Read-only | Effort | Steer | Follow-up | Degraded |
 |---|---|---|---|---|---|---|---|---|
-| `codex` | OpenAI (`codex`) | yolo | readonly–yolo | yes: `--sandbox read-only` | off, minimal–xhigh | yes | yes | — |
+| `codex` | OpenAI (`codex`) | yolo | readonly–yolo | yes: `--sandbox read-only` | off, minimal–max (model-advertised) | yes | yes | — |
 | `pi` | pi itself (`pi`) | yolo | readonly–yolo | yes: `--tools read,grep,find,ls` | off–max | yes | yes | — |
-| `kimi` | Moonshot (`kimi`) | yolo | readonly–yolo | yes: plan-mode guard vetoes Write/Edit + driver-rejected prompts | off–max, session-only (one-shot refused) | no | yes | — |
-| `codebuddy` | Tencent (`codebuddy`) | yolo | readonly–yolo | best-effort: `default` + `--settings` + PreToolUse Bash hook | minimal–max (no off) | yes | yes | — |
-| `claude` | Anthropic (`claude`) | yolo | readonly–yolo | yes: `dontAsk` mode denies what was not pre-approved | low–max | yes | yes | fixture-tested only |
-| `reasonix` | DeepSeek-native (`reasonix`) | yolo | readonly–yolo | no pinned tier: driver-rejected prompts confine ≤1.38.7; fail-open from ≥1.38.8 | off–max; ACP forwards none | yes | yes | — |
+| `kimi` | Moonshot (`kimi`) | yolo | readonly–yolo | plan-mode guard vetoes Write/Edit + driver-rejected prompts (delegated subagent writes not confined) | off–max, session-only (one-shot refused) | yes, capability-gated | yes | — |
+| `codebuddy` | Tencent (`codebuddy`) | yolo | readonly–yolo | best-effort: `dontAsk` + `--settings` + Bash hook | off–max (ACP advertised); minimal–max one-shot | yes | yes | — |
+| `claude` | Anthropic (`claude`) | yolo | readonly–yolo | yes: `dontAsk` mode denies what was not pre-approved | low–max | yes | yes | statically aligned with Claude Code 2.1.358 / SDK 0.3.358; fixture-tested only, not live-tested |
 | `qoder` | Alibaba (`qodercli`) | yolo | readonly–yolo | yes: `dont_ask` + built-in tool allowlist | off, low–max (no minimal) | yes, version-gated | yes | — |
 | `dsh` | DeepSeek harness (`dsh`) | yolo | readonly–yolo | yes: dsh sandbox via `DSH_PERMISSION_MODE` over a permission-preset overlay; readonly/write escalations driver-denied | off–max, ACP advertised | no | yes | — |
 
@@ -19,15 +18,15 @@ Read-only names the enforcement layer; `degraded` marks a known-degraded upstrea
 
 ## kimi: tiers over ACP, print mode still yolo-only
 
-A dispatch boots `kimi acp`, sets the tier with `session/set_mode` before the first prompt (`readonly` → `plan`, `write` → `auto`, `yolo` → `yolo`) and configures effort and model per session. The one-shot `-p` spelling pins no tier and refuses effort. Details: [kimi.md](kimi.md).
+A dispatch boots `kimi acp`, sets the tier with `session/set_mode` before the first prompt (`readonly` → `plan`, `write` → `auto`, `yolo` → `yolo`) and configures effort and model per session. Steer uses `_session/steering` only when top-level `_meta.steering.supported` is true; otherwise `external_agent_steer` refuses without sending RPC and follow-up still works. The one-shot `-p` spelling pins no tier and refuses effort. Details: [kimi.md](kimi.md).
 
-## reasonix: readonly version boundary
+## codebuddy ACP
 
-`reasonix acp` (the only production path) rejects `--permission-mode`, so nothing pins the tier: readonly rests on the driver rejecting `session/request_permission`. Through v1.38.7 `session/new` boots in `Ask`: writes and bash calls prompt and are rejected — effective. From v1.38.8 (commit 4daa815be) it hardcodes `workspace-write`, so in-workspace writes and writer bash run unprompted and readonly silently stops confining; outside-workspace writes and the bash Seatbelt sandbox still bound it. `tool_approval` changed there: tier pinning must capability-negotiate from `session/new`'s `configOptions`.
+Readonly `dontAsk`, settings and hook denies soft-deny silently; Bash hook allows are heuristic, and driver `reject` aborts the turn. Write `acceptEdits` is no workspace boundary. Mode, model and `thought_level` (`off`→`disabled`) go via `session/set_config_option`, failing before prompt if unadvertised. Steer uses `session/steer` `contentBlocks` (`steered:true` buffered, `steered:false` refused; never concurrent prompt).
 
 ## qoder: steering version gate
 
-Qoder is driven over its documented stream-json channel; steering needs an announced stable `qodercli_version` ≥ 1.1.49 (the SDK baseline). Missing, malformed, prerelease or older versions make `external_agent_steer` refuse with the reported version; every other tool keeps working. Details: [qoder.md](qoder.md).
+Qoder lazy `system/init` follows the first user message and its `permissionMode` must match requested tier or start fails. Steering needs stable `qodercli_version` ≥ 1.2.6; late unstarted steers are cancelled via `cancel_async_message` at settle. Details: [qoder.md](qoder.md).
 
 ## dsh: shared home, permission overlay
 
@@ -36,10 +35,9 @@ Every ACP spawn passes the final `--patch` overlay, replacing dsh's `permission`
 ## Permission mappings
 
 - codex: `--sandbox read-only`/`workspace-write`/`danger-full-access`.
-- pi: readonly restricts `--tools`; with no sandbox, write and yolo are equivalent.
-- codebuddy: `default` + `--settings` (readonly)/`acceptEdits`/`bypassPermissions`.
-- claude: `dontAsk`/`acceptEdits`/`bypassPermissions` over stream-json; readonly is the CLI's `dontAsk` deny (`permissions.allow` rules and read-only Bash heuristics still apply), preempting the driver's `can_use_tool` backstop.
+- pi: readonly pins `--tools` (extension opt-ins refused); write/yolo default `--no-extensions` unless `noExtensions:false` or `-e` via `extensions`.
+- codebuddy ACP: `dontAsk`+`--settings`+hook/`acceptEdits`/`fullAccess` (one-shot `default`+hook/`acceptEdits`/`bypassPermissions`).
+- claude: persistent stream-json argv carries `--verbose --permission-prompts host` with `dontAsk`/`acceptEdits`/`bypassPermissions`. Under readonly `dontAsk`, CLI denies unapproved tools and skips `can_use_tool` (allow rules, read-only Bash heuristics and hooks apply), preempting the driver's fail-closed `can_use_tool` backstop. Under write (`acceptEdits`) and yolo (`bypassPermissions`), residual host `can_use_tool` prompts are auto-allowed by driver (broader than `acceptEdits` alone); deny rules and hooks still bind.
 - kimi (session; the `-p` spelling pins no tier): `plan`/`auto`/`yolo` over ACP, readonly fail-closed.
-- reasonix (one-shot spelling; `acp` pins no tier): `manual`/`acceptEdits`/`bypassPermissions`; deny rules and OS sandbox still apply.
 - qoder: `dont_ask` + built-in allowlist/`accept_edits`/`bypass_permissions`.
 - dsh: `DSH_PERMISSION_MODE=read-only`/`workspace-write`/`danger-full-access` (codex vocabulary); readonly and write fail closed over ACP, yolo allows escalation.

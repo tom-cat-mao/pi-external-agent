@@ -15,7 +15,7 @@ import { appendFile, mkdir, readFile, readdir, stat } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import type { ExtensionAPI, SessionShutdownEvent, SessionStartEvent } from "@earendil-works/pi-coding-agent";
-import { ADAPTERS, AGENT_IDS, dshEffortToken, mergeSpawnEnv, type AgentEvent, type AgentId, type Effort, type Mode } from "../adapters.ts";
+import { ADAPTERS, AGENT_IDS, dshEffortCandidates, mergeSpawnEnv, piExtensionPolicySuffix, qoderEffortArg, type AgentEvent, type AgentId, type Effort, type Mode } from "../adapters.ts";
 import { ensureStored, extractSummary, placeholderFor } from "../artifacts.ts";
 import { keepAwakeWhileRunning } from "../keep-awake.ts";
 import {
@@ -23,6 +23,7 @@ import {
 	SESSION_DRIVERS,
 	STEER_AGENT_IDS,
 	hasSessionDriver,
+	codebuddyEffortToken,
 	kimiThinkingToken,
 	type SessionDriver,
 	type SteerResult,
@@ -934,7 +935,9 @@ function startPersistentTask(
 		agent,
 		provider: adapter.provider,
 		requestedMode: mode,
-		effectivePolicy: adapter.sessionPolicy?.(mode) ?? `${adapter.session?.steerNote ?? "session"} (persistent session)`,
+		effectivePolicy:
+			(adapter.sessionPolicy?.(mode) ?? `${adapter.session?.steerNote ?? "session"} (persistent session)`) +
+			(agent === "pi" ? piExtensionPolicySuffix(extras) : ""),
 		readOnlyEnforcement: sessionReadOnlyEnforcement(agent, mode),
 		model: model
 			? {
@@ -989,7 +992,7 @@ function startPersistentTask(
 	});
 
 	driver
-		.start({ task: taskText, cwd, mode, model, effort })
+		.start({ task: taskText, cwd, mode, model, effort, extensions: extras.extensions, noExtensions: extras.noExtensions })
 		.then(() => {
 			// argv is only known once the driver has built it, so fill the frozen
 			// receipt copy the task holds from here.
@@ -1013,23 +1016,39 @@ function startPersistentTask(
 }
 
 /**
- * Whether the persistent path can actually forward an effort request. reasonix
- * --acp has no effort flag at all, so an override there would be silently
- * dropped — which is exactly the misleading outcome the receipt exists to
- * prevent, so it is reported instead.
+ * Whether the persistent path forwards effort requests. Every remaining
+ * persistent dialect has a real effort channel (CLI flag or ACP config option).
  */
-export function effortForwardedOnSession(agent: AgentId): boolean {
-	return agent !== "reasonix";
+export function effortForwardedOnSession(_agent: AgentId): boolean {
+	return true;
 }
 
 export function effortSessionNote(agent: AgentId, effort: Effort): string {
-	if (agent === "reasonix") {
-		return `requested "${effort}"; NOT forwarded — reasonix --acp accepts no effort flag (the one-shot path would have passed --effort).`;
+	if (agent === "codebuddy") {
+		return (
+			`Set inside the ACP session after model selection as session/set_config_option thought_level=${codebuddyEffortToken(effort)} ` +
+			`(off maps to disabled); the token is validated against the selected model's advertised thought_level options and verified by echoed ` +
+			"currentValue; on an unadvertised or missing thought_level option the session start fails before any prompt."
+		);
 	}
 	if (agent === "dsh") {
 		return (
-			`Set inside the ACP session as session/set_config_option reasoning_effort=${dshEffortToken(effort)} after the model is selected; ` +
-			"the token must appear in the model's advertised configOptions or the session start is refused."
+			`Set inside the ACP session after model selection via session/set_config_option reasoning_effort: ` +
+			`exact-first candidate resolution sends the first candidate among [${dshEffortCandidates(effort).join(", ")}] present in the selected model's advertised configOptions; ` +
+			'never sends an unadvertised value and never substitutes "" (provider default, which can mean thinking enabled) for off; ' +
+			"if no candidate is advertised the session start fails before any prompt."
+		);
+	}
+	if (agent === "pi") {
+		return (
+			`Passed as --thinking "${effort}"; pi clamps an unsupported level to the model's thinkingLevelMap ` +
+			"(persistent sessions emit a warning naming the applied level when clamped)."
+		);
+	}
+	if (agent === "qoder") {
+		return (
+			`Passed as --reasoning-effort ${qoderEffortArg(effort)} on the session launch argv ("off" is normalized to "none"); ` +
+			"validated locally before spawn, and minimal is refused before any process starts."
 		);
 	}
 	if (agent === "kimi") {
@@ -1052,6 +1071,12 @@ export function modelForwardedOnSession(agent: AgentId): boolean {
 }
 
 export function modelSessionNote(agent: AgentId, model: string): string {
+	if (agent === "codebuddy") {
+		return (
+			`Set inside the ACP session as session/set_config_option model=${model}; "${model}" is checked against the model options advertised ` +
+			"in session and verified by echoed currentValue, or the start is refused before any prompt."
+		);
+	}
 	if (agent === "dsh") {
 		return (
 			`Set inside the ACP session as session/set_config_option model; "${model}" is resolved against ` +
@@ -1242,7 +1267,15 @@ function startOneshotTask(
 	extras: DispatchExtras = {},
 ): Task {
 	const adapter = ADAPTERS[agent];
-	const adapterDispatch = adapter.buildDispatch({ task: taskText, cwd, mode, model, effort });
+	const adapterDispatch = adapter.buildDispatch({
+		task: taskText,
+		cwd,
+		mode,
+		model,
+		effort,
+		extensions: extras.extensions,
+		noExtensions: extras.noExtensions,
+	});
 	if (
 		!Number.isInteger(adapterDispatch.promptArgIndex) ||
 		adapterDispatch.promptArgIndex < 0 ||
@@ -1338,6 +1371,7 @@ function startOneshotTask(
 		notifyFleetChanged();
 	});
 
+	const parseEventLine = adapter.createEventParser?.() ?? ((line: string) => adapter.parseEvent(line));
 	let buffer = "";
 	proc.stdout?.setEncoding("utf8");
 	proc.stdout?.on("data", (chunk: string) => {
@@ -1348,7 +1382,7 @@ function startOneshotTask(
 		for (const raw of lines) {
 			const line = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
 			if (!line.trim()) continue;
-			const event = adapter.parseEvent(line);
+			const event = parseEventLine(line);
 			if (!event) continue;
 			pushEvent(task, event);
 		}
@@ -1363,7 +1397,7 @@ function startOneshotTask(
 		// Flush any trailing partial line: the Claude family emits a single blob
 		// with no terminating newline.
 		if (buffer.trim()) {
-			const event = adapter.parseEvent(buffer.trim());
+			const event = parseEventLine(buffer.trim());
 			if (event) pushEvent(task, event);
 		}
 		task.exitCode = code;
@@ -1447,8 +1481,35 @@ type DispatchCheck = { ok: true } | { ok: false; reason: string };
  * its own fresh worktree, so the conflict check must not refuse it over a writer
  * in the directory the caller named.
  */
-export function validateDispatch(agent: AgentId, mode: Mode, cwd: string, effort: Effort | undefined, conflictCwd: string = cwd): DispatchCheck {
+export function validateDispatch(
+	agent: AgentId,
+	mode: Mode,
+	cwd: string,
+	effort: Effort | undefined,
+	conflictCwd: string = cwd,
+	piExtensions: { extensions?: string[]; noExtensions?: boolean } = {},
+): DispatchCheck {
 	const adapter = ADAPTERS[agent];
+	const explicitExtensions = piExtensions.extensions ?? [];
+	const touchesExtensionConfig = explicitExtensions.length > 0 || piExtensions.noExtensions !== undefined;
+	if (touchesExtensionConfig && agent !== "pi") {
+		return { ok: false, reason: `extensions and noExtensions are pi-only options (requested agent "${agent}").` };
+	}
+	if (agent === "pi") {
+		for (const entry of explicitExtensions) {
+			if (typeof entry !== "string" || !entry.trim() || entry.includes("\0")) {
+				return { ok: false, reason: "pi extensions entries must be non-empty paths or builtin:<name> strings without NUL bytes." };
+			}
+		}
+		if (mode === "readonly" && (piExtensions.noExtensions === false || explicitExtensions.length > 0)) {
+			return {
+				ok: false,
+				reason:
+					"pi readonly pins --tools read,grep,find,ls, which filters out extension tools; " +
+					"extensions and noExtensions:false would not make them usable. Use mode 'write' (or 'yolo') for pi with extensions.",
+			};
+		}
+	}
 
 	// Fail closed below the adapter's floor: an adapter that declares one has no
 	// lower tier at all, and accepting the request would put a label on a run

@@ -180,8 +180,8 @@ export interface DshGuardOptions {
 /** What one offline probe produced: the composed config, or why there is none. */
 export type DshProbeOutcome = { ok: true; dump: string } | { ok: false; reason: string };
 
-/** The memoized anchor results, one per profile; absent until that profile has probed. */
-const compositionWarnings = new Map<DshProfile, string[]>();
+/** Memoized anchor results keyed by profile, overlay and bin; injected `run` probes are never memoized. */
+const compositionWarnings = new Map<string, string[]>();
 
 /** Forget the memoized anchor results, so the next call probes again. */
 export function resetDshCompositionGuard(): void {
@@ -189,8 +189,9 @@ export function resetDshCompositionGuard(): void {
 }
 
 /**
- * The composition anchor: at most one offline dump-config spawn per profile per
- * process. The probe proves what the process will actually compose:
+ * The composition anchor: at most one offline dump-config spawn per
+ * (profile, overlay, bin) per process (a caller-supplied `run` always probes).
+ * The probe proves what the process will actually compose:
  *   (a) our overlay owns the permission row and its defaultPreset reads
  *       DSH_PERMISSION_MODE;
  *   (b) the permission row still carries the three presets this extension maps
@@ -201,7 +202,8 @@ export function resetDshCompositionGuard(): void {
  * as an unavailable anchor and is not memoized: the next dispatch probes again.
  */
 export function dshCompositionWarnings(options: DshGuardOptions): string[] {
-	const memo = compositionWarnings.get(options.profile);
+	const memoKey = `${options.profile}\0${options.overlay}\0${options.bin ?? "dsh"}`;
+	const memo = options.run === undefined ? compositionWarnings.get(memoKey) : undefined;
 	if (memo !== undefined) return memo;
 	const probe = options.run ?? ((argv: string[]) => runDshDumpConfig(options.bin ?? "dsh", argv));
 	const outcome = probe(dshDumpArgv(options.profile, options.overlay));
@@ -212,7 +214,7 @@ export function dshCompositionWarnings(options: DshGuardOptions): string[] {
 		];
 	}
 	const warnings = compositionViolations(outcome.dump, options);
-	compositionWarnings.set(options.profile, warnings);
+	if (options.run === undefined) compositionWarnings.set(memoKey, warnings);
 	return warnings;
 }
 
@@ -253,13 +255,12 @@ interface ConfigRow {
 }
 
 const ROW_START = /^- id:\s*(\S+)\s*$/;
-const PATCHED_BY = /patched by ([^,\s]+)/g;
+const PATCHED_BY = /patched by (.+)$/;
 
 /**
- * Index a config dump by row id. dsh marks a patched row with a
- * "patched by <file>" comment on the line above it. A row several patches wrote
- * carries one marker per patch in composition order, so the LAST marker is the
- * patch that won.
+ * Index a config dump by row id. dsh marks a patched row with a comment above
+ * it reading "patched by <file1>, <file2>" when several patches wrote it; the
+ * last comma-separated path is the patch in composition order that won.
  */
 function configRows(dump: string): Map<string, ConfigRow> {
 	const rows = new Map<string, ConfigRow>();
@@ -267,7 +268,13 @@ function configRows(dump: string): Map<string, ConfigRow> {
 	let current: ConfigRow | undefined;
 	for (const line of dump.split("\n")) {
 		if (line.trimStart().startsWith("#")) {
-			for (const marker of line.matchAll(PATCHED_BY)) pendingPatch = marker[1];
+			const match = PATCHED_BY.exec(line.trimEnd());
+			const winner = match?.[1]
+				.split(/,\s*/)
+				.map((part) => part.trim())
+				.filter(Boolean)
+				.at(-1);
+			if (winner) pendingPatch = winner;
 			continue;
 		}
 		const start = ROW_START.exec(line);
@@ -282,18 +289,27 @@ function configRows(dump: string): Map<string, ConfigRow> {
 	return rows;
 }
 
-/** The value of a key line inside the row's own config block, if there is one. */
+/** The value of a config key in a row, joining folded plain/quoted continuation lines. */
 function rowValue(row: ConfigRow, key: string): string | undefined {
-	const pattern = new RegExp(`^\\s+${key}:\\s*(.+?)\\s*$`);
+	const pattern = new RegExp(`^(\\s+)${key}:\\s*(.+?)\\s*$`);
 	for (let index = 0; index < row.lines.length; index += 1) {
 		const header = /^(\s+)config:\s*$/.exec(row.lines[index]);
 		if (!header) continue;
 		const indent = header[1].length;
-		for (const line of row.lines.slice(index + 1)) {
+		for (let cursor = index + 1; cursor < row.lines.length; cursor += 1) {
+			const line = row.lines[cursor];
 			const lineIndent = /^\s*/.exec(line)![0].length;
 			if (line.trim() && lineIndent <= indent) break;
 			const match = pattern.exec(line);
-			if (match) return match[1];
+			if (!match) continue;
+			const valueIndent = match[1].length;
+			const parts = [stripYamlComment(line.slice(valueIndent + key.length + 1)).trim()];
+			for (const next of row.lines.slice(cursor + 1)) {
+				const nextIndent = /^\s*/.exec(next)![0].length;
+				if (!next.trim() || nextIndent <= valueIndent || /^\s+[^\s:#]+:\s*/.test(next)) break;
+				parts.push(stripYamlComment(next).trim());
+			}
+			return parts.join(" ");
 		}
 	}
 	return undefined;

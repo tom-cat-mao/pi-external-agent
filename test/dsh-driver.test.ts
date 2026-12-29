@@ -1,7 +1,7 @@
 /**
  * dsh (DeepSeek harness) ACP session driver, over a fake `dsh` executable.
  *
- * What the driver owes dsh 0.2.1-rc.2, and what this suite pins down:
+ * What the driver owes dsh 0.4.0-rc.1, and what this suite pins down:
  *   - the entry is a profile, `--profile acp`, never a bare `--acp`, followed by
  *     the `--patch` permission overlay; the task travels on the protocol rather
  *     than in the startup argv;
@@ -21,7 +21,7 @@
  *     requests independently, happens to use an id the client is still waiting
  *     on (a request is never a response);
  *   - dsh refuses steer without sending a second prompt; a harness that DOES
- *     advertise a vendor steer method keeps using it (reasonix regression).
+ *     advertise a vendor steer method keeps using it.
  *
  * No live dsh run happens here: the protocol client talks to the fixture, and
  * provisioning is exercised against a temporary HOME. The composition anchor's
@@ -40,11 +40,12 @@ import path from "node:path";
 import { ADAPTERS, EFFORT_LEVELS, type Effort, type Mode } from "../src/adapters.ts";
 import { DSH_OVERLAY_NAME, dshCompositionWarnings, dshOverlayContent, resetDshCompositionGuard } from "../src/dsh-launch.ts";
 import { SESSION_DRIVERS, type SessionDriver, type TurnOutcome } from "../src/drivers/index.ts";
+import { AcpDriver } from "../src/drivers/acp.ts";
 
 const BB_JS = '!!js';
 
 /**
- * A fake ACP harness for both dsh and reasonix. It records every frame it
+ * A fake ACP harness for dsh and vendor-steer scenarios. It records every frame it
  * receives and answers the standard handshake; the env switches drive the
  * scenario (held turn, permission prompt, rejected config option, advertised
  * steer method).
@@ -65,7 +66,14 @@ if (process.argv.slice(2).includes("--dump-config")) {
       "- id: approval\\n  config:\\n    policy: ${BB_JS} process.env.DSH_PERMISSION_MODE === 'danger-full-access' ? 'never' : 'ask'\\n",
     );
   } else {
-    process.stdout.write("# == base, patched by /fixtures/overlay.yml\\n- id: permission\\n  config:\\n    defaultPreset: danger-full-access\\n");
+    const overlay = process.argv[process.argv.indexOf("--patch") + 1];
+    process.stdout.write(
+      "# == base, patched by " + overlay + "\\n" +
+      "- id: permission\\n  config:\\n    presets:\\n      read-only:\\n        sandbox: read-only\\n        approval: ask\\n      workspace-write:\\n        sandbox: workspace-write\\n        approval: ask\\n      danger-full-access:\\n        sandbox: danger-full-access\\n        approval: never\\n" +
+      "    defaultPreset: ${BB_JS} process.env.DSH_PERMISSION_MODE ?? 'workspace-write'\\n" +
+      "- id: sandbox-policy\\n  config:\\n    mode: ${BB_JS} process.env.DSH_PERMISSION_MODE ?? 'workspace-write'\\n" +
+      "- id: approval\\n  config:\\n    policy: ${BB_JS} process.env.DSH_PERMISSION_MODE === 'danger-full-access' ? 'never' : 'ask'\\n",
+    );
   }
   process.exit(0);
 }
@@ -100,10 +108,12 @@ const modelChoices = [
   ] },
 ];
 let selectedModel = JSON.stringify(["provider-a", "alpha"]);
+let selectedEffort = "off";
+let currentEffortValues = effortValues;
 function configOptions() {
   return [
     { id: "model", currentValue: selectedModel, options: modelChoices },
-    { id: "reasoning_effort", currentValue: "off", options: effortValues.map(value => ({ value, name: value })) },
+    { id: "reasoning_effort", currentValue: selectedEffort, options: currentEffortValues.map(value => ({ value, name: value })) },
   ];
 }
 
@@ -170,8 +180,16 @@ function handle(msg) {
     if (failConfig) {
       send({ jsonrpc: "2.0", id: msg.id, error: { code: -32602, message: "unknown config option" } });
     } else {
-      if (msg.params.configId === "model") selectedModel = msg.params.value;
-      send({ jsonrpc: "2.0", id: msg.id, result: { configOptions: configOptions() } });
+      if (msg.params.configId === "model") {
+        selectedModel = msg.params.value;
+        if (process.env.DSH_MOCK_POST_MODEL_EFFORT_OPTIONS) currentEffortValues = JSON.parse(process.env.DSH_MOCK_POST_MODEL_EFFORT_OPTIONS);
+      }
+      if (msg.params.configId === "reasoning_effort" && process.env.DSH_MOCK_BAD_EFFORT_ECHO !== "1") selectedEffort = msg.params.value;
+      if (msg.params.configId === "reasoning_effort" && process.env.DSH_MOCK_NO_EFFORT_CONFIG === "1") {
+        send({ jsonrpc: "2.0", id: msg.id, result: {} });
+      } else {
+        send({ jsonrpc: "2.0", id: msg.id, result: { configOptions: configOptions() } });
+      }
     }
     return;
   }
@@ -195,7 +213,7 @@ function handle(msg) {
     else endTurn(msg.id);
     return;
   }
-  // Anything else (reasonix's vendor steer method): record it and accept.
+  // Anything else (an advertised vendor steer method): record it and accept.
   record({ kind: "steer_method", method: msg.method, sessionId: msg.params && msg.params.sessionId, text: msg.params && msg.params.prompt ? msg.params.prompt[0].text : null });
   send({ jsonrpc: "2.0", id: msg.id, result: { disposition: "queued" } });
 }
@@ -252,48 +270,15 @@ function overlayIn(home: string): string {
 }
 
 /**
- * A composed config that satisfies every anchor check, as the probe would print
- * it for these fixture files. The anchor itself is test/dsh.test.ts's subject;
- * this suite needs it silent so that the fixture `dsh` — which answers the ACP
- * handshake, not `--dump-config` — is never asked to compose anything.
- *
- * Both profiles are armed: the anchor memoizes PER PROFILE, and a session start
- * probes `acp`, so arming only the one-shot profile would leave every session
- * test probing through the fixture.
+ * Pre-arm the anchor memo for this fixture home by running the fixture `dsh`
+ * `--dump-config` once per profile (makeHarness has already prepended dir to
+ * PATH). Keyed by (profile, overlayIn(home), "dsh"), so session starts hit the
+ * memo while foreign-dump tests with armAnchor: false still probe live.
  */
 function armedAnchor(home: string): void {
 	resetDshCompositionGuard();
 	for (const profile of ["headless", "acp"] as const) {
-		dshCompositionWarnings({
-			overlay: overlayIn(home),
-			profile,
-			run: () => ({
-				ok: true,
-				dump: [
-					`# == @deepseek-ai/dsh-base, patched by ${overlayIn(home)}`,
-					"- id: permission",
-					"  config:",
-					"    presets:",
-					"      read-only:",
-					"        sandbox: read-only",
-					"        approval: ask",
-					"      workspace-write:",
-					"        sandbox: workspace-write",
-					"        approval: ask",
-					"      danger-full-access:",
-					"        sandbox: danger-full-access",
-					"        approval: never",
-					"    defaultPreset: !!js process.env.DSH_PERMISSION_MODE ?? 'workspace-write'",
-					"- id: sandbox-policy",
-					"  config:",
-					"    mode: !!js process.env.DSH_PERMISSION_MODE ?? 'workspace-write'",
-					"- id: approval",
-					"  config:",
-					"    policy: !!js process.env.DSH_PERMISSION_MODE === 'danger-full-access' ? 'never' : 'ask'",
-					"",
-				].join("\n"),
-			}),
-		});
+		assert.deepEqual(dshCompositionWarnings({ overlay: overlayIn(home), profile }), []);
 	}
 }
 
@@ -332,7 +317,10 @@ function withTimeout<T>(promise: Promise<T>, label: string, timeoutMs = 10_000):
 	]);
 }
 
-function makeHarness(agent: "dsh" | "reasonix", options: { home?: string; mockEnv?: Record<string, string>; armAnchor?: boolean } = {}): Harness {
+function makeHarness(
+	agent: "dsh" | "codebuddy",
+	options: { home?: string; mockEnv?: Record<string, string>; armAnchor?: boolean; bareDialect?: boolean } = {},
+): Harness {
 	const bin = ADAPTERS[agent].bin;
 	const dir = makeFixtureDir({ [bin]: ACP_MOCK });
 	const logPath = path.join(dir, "session.jsonl");
@@ -350,7 +338,7 @@ function makeHarness(agent: "dsh" | "reasonix", options: { home?: string; mockEn
 	// fixture home so the fixture `dsh` is never asked to compose a config.
 	if (agent === "dsh" && options.home && options.armAnchor !== false) armedAnchor(options.home);
 
-	const driver = SESSION_DRIVERS[agent]!();
+	const driver = options.bareDialect ? new AcpDriver({ id: agent, baseArgv: () => [] }) : SESSION_DRIVERS[agent]!();
 	const settled = new Promise<TurnOutcome>((resolve) => driver.onTurnEnd(resolve));
 
 	return {
@@ -654,6 +642,110 @@ test("dsh ACP session refuses an effort the selected model does not advertise", 
 	}
 });
 
+test("dsh ACP effort resolves exact-first candidates against the selected model's post-set vocabulary", async () => {
+	const cases: Array<{ effort: Effort; postModel: string[]; expected: string }> = [
+		{ effort: "minimal", postModel: ["off", "low", "medium", "high", "xhigh"], expected: "low" },
+		{ effort: "medium", postModel: ["off", "low", "medium", "high", "xhigh"], expected: "medium" },
+		{ effort: "xhigh", postModel: ["off", "low", "medium", "high", "xhigh"], expected: "xhigh" },
+		{ effort: "xhigh", postModel: ["off", "low", "high", "max"], expected: "max" },
+		{ effort: "off", postModel: ["none", "low", "high"], expected: "none" },
+		{ effort: "off", postModel: ["disabled", "low", "high"], expected: "disabled" },
+		{ effort: "max", postModel: ["xhigh", "max"], expected: "max" },
+	];
+	for (const item of cases) {
+		const home = makeHome();
+		const harness = makeHarness("dsh", {
+			home,
+			mockEnv: {
+				DSH_MOCK_EFFORT_OPTIONS: JSON.stringify(["off", "high", "max"]),
+				DSH_MOCK_POST_MODEL_EFFORT_OPTIONS: JSON.stringify(item.postModel),
+			},
+		});
+		try {
+			await harness.start({ mode: "yolo", model: "alpha", effort: item.effort });
+			await waitFor(`the prompt for ${item.effort}`, () => ofKind(harness.records(), "prompt")[0]);
+			const configured = ofKind(harness.records(), "set_config_option");
+			assert.deepEqual(
+				configured.map((record) => [record.configId, record.value]),
+				[["model", JSON.stringify(["provider-a", "alpha"])], ["reasoning_effort", item.expected]],
+				`${item.effort} should resolve ${item.expected} from post-model vocabulary ${item.postModel.join(", ")}`,
+			);
+		} finally {
+			harness.stop();
+		}
+	}
+});
+
+test("dsh ACP effort resolves without a model override from session/new advertised values", async () => {
+	const harness = makeHarness("dsh", { home: makeHome(), mockEnv: { DSH_MOCK_EFFORT_OPTIONS: JSON.stringify(["low", "medium", "high"]) } });
+	try {
+		await harness.start({ mode: "yolo", effort: "medium" });
+		await waitFor("the prompt", () => ofKind(harness.records(), "prompt")[0]);
+		assert.deepEqual(
+			ofKind(harness.records(), "set_config_option").map((record) => record.value),
+			["medium"],
+		);
+	} finally {
+		harness.stop();
+	}
+});
+
+test("dsh ACP effort off never substitutes the empty provider-default token", async () => {
+	const harness = makeHarness("dsh", {
+		home: makeHome(),
+		mockEnv: { DSH_MOCK_EFFORT_OPTIONS: JSON.stringify(["", "low", "high"]) },
+	});
+	try {
+		await assert.rejects(() => harness.start({ mode: "yolo", effort: "off" }), /does not offer reasoning effort "off"/);
+		assert.deepEqual(ofKind(harness.records(), "prompt"), []);
+		assert.deepEqual(
+			ofKind(harness.records(), "set_config_option").filter((record) => record.configId === "reasoning_effort"),
+			[],
+			"off with only '' advertised must fail before any reasoning_effort set",
+		);
+	} finally {
+		harness.stop();
+	}
+});
+
+test("dsh ACP effort refusal names candidates tried and advertised values and sends no prompt", async () => {
+	const harness = makeHarness("dsh", {
+		home: makeHome(),
+		mockEnv: { DSH_MOCK_EFFORT_OPTIONS: JSON.stringify(["low", "high"]) },
+	});
+	try {
+		await assert.rejects(() => harness.start({ mode: "yolo", effort: "xhigh" }), (err: unknown) => {
+			const message = err instanceof Error ? err.message : String(err);
+			assert.match(message, /does not offer reasoning effort "xhigh"/);
+			assert.match(message, /xhigh, max/);
+			assert.match(message, /low, high/);
+			return true;
+		});
+		assert.deepEqual(ofKind(harness.records(), "prompt"), []);
+		assert.deepEqual(ofKind(harness.records(), "set_config_option"), []);
+	} finally {
+		harness.stop();
+	}
+});
+
+test("dsh ACP effort fails closed when set_config_option response is malformed or currentValue disagrees", async () => {
+	const malformed = makeHarness("dsh", { home: makeHome(), mockEnv: { DSH_MOCK_NO_EFFORT_CONFIG: "1" } });
+	try {
+		await assert.rejects(() => malformed.start({ mode: "yolo", effort: "high" }), /reasoning_effort returned no configOptions/);
+		assert.deepEqual(ofKind(malformed.records(), "prompt"), []);
+	} finally {
+		malformed.stop();
+	}
+
+	const mismatch = makeHarness("dsh", { home: makeHome(), mockEnv: { DSH_MOCK_BAD_EFFORT_ECHO: "1" } });
+	try {
+		await assert.rejects(() => mismatch.start({ mode: "yolo", effort: "high" }), /did not apply "high"/);
+		assert.deepEqual(ofKind(mismatch.records(), "prompt"), []);
+	} finally {
+		mismatch.stop();
+	}
+});
+
 // ---------------------------------------------------------------------------
 // Permissions
 // ---------------------------------------------------------------------------
@@ -702,6 +794,16 @@ test("dsh ACP session yolo: a sandbox escalation is allowed", async () => {
 	const response = await answerPermission("yolo", PERMISSION_WITH_REJECT);
 	assert.equal(response.error, null);
 	assert.deepEqual(response.outcome, { outcome: "selected", optionId: "allow-once-1" });
+});
+
+test("dsh ACP session handles dsh 0.4.0's exact allow-once / reject-once optionIds", async () => {
+	const exact = JSON.stringify([
+		{ optionId: "allow-once", name: "Allow once", kind: "allow_once" },
+		{ optionId: "reject-once", name: "Reject", kind: "reject_once" },
+	]);
+	assert.deepEqual((await answerPermission("readonly", exact)).outcome, { outcome: "selected", optionId: "reject-once" });
+	assert.deepEqual((await answerPermission("write", exact)).outcome, { outcome: "selected", optionId: "reject-once" });
+	assert.deepEqual((await answerPermission("yolo", exact)).outcome, { outcome: "selected", optionId: "allow-once" });
 });
 
 test("dsh ACP session: repeated escalations are all answered, and none is read as the prompt's reply", async () => {
@@ -793,11 +895,12 @@ test("dsh ACP session: steer is refused without a concurrent session/prompt", as
 	}
 });
 
-test("reasonix ACP session keeps steering through its advertised vendor method", async () => {
-	// Regression guard: the codebuddy/dsh fallback must not swallow a harness
+test("ACP session uses an advertised vendor steer method when present", async () => {
+	// Regression guard: the concurrent-prompt fallback must not swallow a harness
 	// that advertises a steer method of its own.
-	const harness = makeHarness("reasonix", {
-		mockEnv: { DSH_MOCK_HOLD: "1", DSH_MOCK_STEER_METHOD: "reasonix/session/steer" },
+	const harness = makeHarness("codebuddy", {
+		bareDialect: true,
+		mockEnv: { DSH_MOCK_HOLD: "1", DSH_MOCK_STEER_METHOD: "vendor/session/steer" },
 	});
 	try {
 		await harness.start({ mode: "yolo", task: "audit the parser" });
@@ -808,7 +911,7 @@ test("reasonix ACP session keeps steering through its advertised vendor method",
 		assert.match(result.note ?? "", /disposition: queued/);
 
 		const steer = await waitFor("the vendor steer call", () => ofKind(harness.records(), "steer_method")[0]);
-		assert.equal(steer.method, "reasonix/session/steer");
+		assert.equal(steer.method, "vendor/session/steer");
 		assert.equal(steer.text, "focus on the lexer");
 		assert.equal(steer.sessionId, "s1");
 		assert.equal(ofKind(harness.records(), "prompt").length, 1, "the vendor method was replaced by a second prompt");

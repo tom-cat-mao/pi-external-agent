@@ -1,51 +1,42 @@
 # Qoder
 
-The current contract for driving `qodercli` over its documented stream-json channel.
+Contract for `qodercli` 1.2.7 (`@qoder-ai/qodercli` npm `latest`) over `-p --input-format stream-json`.
 
 ## Invocation and framing
 
-One-shot dispatches use `qodercli -p <task> --output-format stream-json`; persistent sessions use `qodercli -p --output-format stream-json --input-format stream-json`. In the streaming form the task text is not an argv argument: it is one JSON object per LF on stdin.
+One-shot uses `qodercli -p <task> --output-format stream-json`; persistent sessions use `qodercli -p --output-format stream-json --input-format stream-json` without a prompt argv. Each turn is one LF JSON line: `{"type":"user","message":{"role":"user","content":[{"type":"text","text":"..."}]},"parent_tool_use_id":null,"uuid":"<randomUUID>"}`.
 
-```json
-{"type":"user","message":{"role":"user","content":[{"type":"text","text":"…"}]},"parent_tool_use_id":null,"uuid":"…"}
-```
+## Lazy handshake
 
-The `uuid` is a `randomUUID`, because the protocol keys commands by it.
+On 1.2.6/1.2.7 headless stream-json the CLI rejects the `initialize` control request (`control_response` `subtype:"error"`, `error_code:"unsupported_request"`). Session init is lazy: it starts only after the first non-empty user message and then emits `system`/`init`. Driver sends the first user message immediately, holds `booting` until `system/init` (or 120s timeout/exit), then resolves `start()` with turn 1 active. It never sends `initialize`.
 
-## Handshake
+`system/init` carries `qodercli_version`, `model`, `tools`, camelCase `permissionMode` (`dontAsk`/`acceptEdits`/`bypassPermissions`) and capabilities `["interrupt_receipt_v1","interrupt_cancel_queued_v1"]`.
 
-Boot sends the SDK `initialize` control request as soon as the process is up, then waits for **either** its `control_response` **or** the CLI's `system`/`init` record before sending the first user message. Neither signal is sufficient on its own: an authenticated CLI answers `initialize` and announces `system`/`init` later; an unauthenticated one announces `system`/`init` and never answers. A failure frame arriving with the handshake — a synthetic API error, a failed result, an unanswerable control request — makes `start()` throw instead of opening a turn on a dead session.
+- `permissionMode` must match requested tier (`readonly`→`dontAsk`, `write`→`acceptEdits`, `yolo`→`bypassPermissions`). Mismatch while booting kills child and rejects `start()`; mismatch after boot fails turn and kills child.
+- Pre-init auth/startup failure writes a synthetic `system/init`, `<synthetic>` assistant error and `is_error:true` result (string `result`, plus possible `error_during_execution`). During boot driver suppresses synthetic error events, never emits fake `done`/`message`, and rejects `start()` with the auth message.
 
-## Turn semantics
+## Turn and result records
 
-- `result` ends exactly one turn. A result record without a `subtype` is incomplete and is ignored rather than settling the turn with an empty answer.
-- An unrecovered, truncated main-assistant stream settles as cancelled; a synthetic main-assistant API error fails the turn with its message. Child-assistant errors do not independently fail or cancel the main turn.
-- A leftover result after a cancel does not create a new task turn.
+`result` settles one turn. Accepted terminals: `subtype:"success"` with string `result` or `is_error:true`; error subtypes `error_during_execution`, `error_max_turns`, `error_max_budget_usd`, `error_max_structured_output_retries`; or any `is_error:true` with subtype. Missing/non-string `subtype` is ignored. `failed` requires `is_error:true`, an error subtype or parser `error` event (plain `subtype:"success"` is not failed just from fallback text).
 
-## Steering
+Failure payloads carry `errors: string[]` without `result`; `parseQoderStreamLine` joins `errors` first, then `result`, `error_message`, `terminal_reason` or subtype. Shared Claude helpers are untouched.
 
-A steer is one user message with `priority: "next"` — the documented "next suitable opportunity", a step boundary — and `shouldQuery: false`, so it joins the active turn without starting one of its own. It never interrupts and is never promoted into an independent turn. The receipt therefore reports the guidance as **sent/queued**, not applied: guidance that arrives after the turn's last step stays as context for the next user message. Steering never sends `priority: "now"`.
+- All-zero `usage` (Qoder zeroes token counts unless internal flags expose them) emits no `usage`/`costUsd`/`contextTokens`; real nonzero counts map to `in`/`out`/`cached` usage.
+- `total_cost_usd` is hardcoded `0` on Qoder (no cost events; credits are `total_credits`, not USD). `modelUsage[*].contextWindow` is `0`, so `contextWindow` stays undefined (never faked).
+- Main-assistant `aborted:true` not superseded by a complete main assistant message -> `cancelled`; synthetic main-assistant API errors fail turn. Child-assistant errors (`parent_tool_use_id` non-null) do not settle main turn.
+
+## Steering and unstarted-steer cleanup
+
+`steer` sends one user message with `priority:"next"` and `shouldQuery:false` (never `"now"`, never interrupts). Verified 1.2.7 headless input pump reads `priority` (`next` default) and **drops `shouldQuery`**: step-boundary drains (`priority<=next`) inject prompt commands into the active AgentLoop and mark them consumed, so pump does not re-run them.
+
+Receipt says queued/sent for next step boundary, never confirmed applied. Because `shouldQuery` is dropped, a steer arriving after the last drain would otherwise run as a new turn. Driver tracks steer `uuid`s until `command_lifecycle` `state:"started"` (injected), sends `cancel_async_message` (`message_uuid`) best-effort for still-unstarted steers at turn settle and before next `followUp`, and never claims applied delivery.
 
 ## Version gate
 
-A steer is sent only when the announced `qodercli_version` is present, a stable release number, and at least 1.1.49. The version is read from the `system`/`init` record, or from the same field in the `initialize` response when present. A missing, malformed, prerelease or older version makes `external_agent_steer` refuse with the reported version and an upgrade note, writes no steer frame, and leaves start, status, follow-up and stop fully usable. 1.1.49 is the documented-contract baseline this adapter targets — not a claim about the vendor's earliest supporting release.
+`external_agent_steer` requires stable `qodercli_version` from `system/init` ≥ `1.2.6` (verified concurrent input/control pump on `-p --input-format stream-json`). Releases 1.2.0–1.2.5 read stdin sequentially and `await` each turn before reading next line, so steer and interrupt sit unread until turn ends. The legacy 1.1.49 SDK-worker channel does not exist in 1.2.7. Missing, malformed, prerelease or older versions refuse steer with reported version; start, status, follow-up and stop keep working.
 
-## Cancel
+## Cancel, permissions and trust
 
-Cancellation is the SDK `interrupt` control request. A matched response reporting `still_queued` produces a warning; the hub's stop path then terminates the process.
-
-## Permission requests
-
-Every inbound `can_use_tool` control request is answered with its own `request_id` echoed back: fail-closed `deny` for readonly and write, `allow` for yolo. A request without a usable id fails the turn instead of leaving the CLI blocked on a reply nobody sends.
-
-## command_lifecycle
-
-`command_lifecycle` records are honoured when the CLI sends them: a `discarded` or `cancelled` state for a steer raises a warning rather than letting an earlier "accepted" claim stand.
-
-## Permission tiers
-
-- readonly — `--permission-mode dont_ask`, `--tools Read,Grep,Glob,WebSearch,WebFetch`, `--disallowed-tools mcp__*,Agent`, `--strict-mcp-config` with an empty server list, and `--settings {"disableAllHooks":true}`.
-- write — `--permission-mode accept_edits` (in-directory edits auto-approved; every other ask is refused).
-- yolo — `--permission-mode bypass_permissions`.
-
-Non-default modes require a trusted startup directory; otherwise the CLI falls back to `default`, where a headless ask is denied.
+- Cancel sends `interrupt` control request with `cancel_queued:true`; non-empty `still_queued` in response emits a warning. `cancel()` during boot kills child so lazy-init turn never runs.
+- Inbound `can_use_tool` replies echo `request_id`: `deny` for `readonly` and `write`, `allow` for `yolo`. Missing `request_id` fails turn (or boot) and stops process.
+- Tiers: `readonly` = `--permission-mode dont_ask` (denies asks without prompting; internal `dontAsk`) + `--tools Read,Grep,Glob,WebSearch,WebFetch` (unlisted built-ins denied and removed from active tools) + `--disallowed-tools mcp__*,Agent` + `--strict-mcp-config --mcp-config {"mcpServers":{}}` + `--settings {"disableAllHooks":true}` (also stops statusLine); `write` = `accept_edits`; `yolo` = `bypass_permissions`. Headless non-TTY `-p` auto-trusts cwd; driver still verifies `init.permissionMode`.

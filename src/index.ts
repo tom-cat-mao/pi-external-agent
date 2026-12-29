@@ -15,7 +15,7 @@
  * 2. Permission tiers are enforced mechanically — by the target harness, or by the
  *    session driver answering protocol permission requests (dsh readonly/write ACP escalation deny) —
  *    never by a prompt request, and defaults are per-adapter:
- *    codex/pi/kimi/codebuddy/reasonix/qoder/claude/dsh
+ *    codex/pi/kimi/codebuddy/qoder/claude/dsh
  *    yolo, with every tier open (kimi's readonly is plan mode plus the driver
  *    rejecting permission prompts, and its print spelling stays yolo-only);
  *    concurrent write/yolo tasks in the same directory are refused outright.

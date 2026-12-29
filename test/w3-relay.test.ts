@@ -55,8 +55,13 @@ const scenario = process.env.QODER_MOCK_SCENARIO ? JSON.parse(process.env.QODER_
 const logFile = process.env.QODER_MOCK_LOG_FILE;
 function record(entry) { if (logFile) fs.appendFileSync(logFile, JSON.stringify(entry) + "\\n"); }
 function send(value) { process.stdout.write(JSON.stringify(value) + "\\n"); }
-send({ type: "system", subtype: "init", protocol_version: "1.4.0", capabilities: [], commands: [],
-  session_id: "sess-" + Date.now(), model: "auto", permissionMode: "bypass_permissions", qodercli_version: scenario.version === undefined ? "1.1.49" : scenario.version });
+const pmIdx = process.argv.indexOf("--permission-mode");
+const pmArg = pmIdx >= 0 ? process.argv[pmIdx + 1] : "default";
+const wirePerm = pmArg === "dont_ask" ? "dontAsk" : pmArg === "accept_edits" ? "acceptEdits"
+               : pmArg === "bypass_permissions" ? "bypassPermissions" : "default";
+const initFrame = { type: "system", subtype: "init", protocol_version: "1.4.0", capabilities: [], commands: [],
+  session_id: "sess-" + Date.now(), model: "auto", permissionMode: wirePerm, qodercli_version: scenario.version === undefined ? "1.2.7" : scenario.version };
+let initSent = false;
 let buffer = "";
 let index = 0;
 const heldForSteer = new Map();
@@ -95,6 +100,10 @@ process.stdin.on("data", (chunk) => {
 				const held = Array.from(heldForSteer.values());
 				heldForSteer.clear();
 				for (const entry of held) finish(entry.turnIndex, entry.plan);
+			} else if (!initSent) {
+				initSent = true;
+				send(initFrame);
+				runTurn();
 			} else {
 				runTurn();
 			}
@@ -108,6 +117,8 @@ process.stdin.on("data", (chunk) => {
 				const held = Array.from(heldForInterrupt.values());
 				heldForInterrupt.clear();
 				for (const entry of held) finish(entry.turnIndex, entry.plan);
+			} else if (subtype === "cancel_async_message") {
+				send({ type: "control_response", response: { subtype: "success", request_id: msg.request_id, response: { cancelled: true } } });
 			} else {
 				send({ type: "control_response", response: { subtype: "error", request_id: msg.request_id, error: "unsupported" } });
 			}
@@ -120,8 +131,11 @@ process.stdin.on("data", (chunk) => {
 /** One turn, then the process is gone: the session the hub can no longer reach. */
 const QODER_EXIT_MOCK = `#!/usr/bin/env node
 function send(value) { process.stdout.write(JSON.stringify(value) + "\\n"); }
-send({ type: "system", subtype: "init", protocol_version: "1.4.0", capabilities: [], commands: [],
-  session_id: "sess-exit", model: "auto", permissionMode: "bypass_permissions", qodercli_version: "1.1.49" });
+const pmIdx = process.argv.indexOf("--permission-mode");
+const pmArg = pmIdx >= 0 ? process.argv[pmIdx + 1] : "default";
+const wirePerm = pmArg === "dont_ask" ? "dontAsk" : pmArg === "accept_edits" ? "acceptEdits"
+               : pmArg === "bypass_permissions" ? "bypassPermissions" : "default";
+let initSent = false;
 let buffer = "";
 process.stdin.setEncoding("utf8");
 process.stdin.on("data", (chunk) => {
@@ -137,10 +151,17 @@ process.stdin.on("data", (chunk) => {
 			continue;
 		}
 		if (msg.type === "user") {
-			send({ type: "result", subtype: "success", is_error: false, result: "EXITED_ANSWER", duration_ms: 1,
-			  duration_api_ms: 1, num_turns: 1, stop_reason: "end_turn", total_cost_usd: 0, usage: {}, modelUsage: {},
-			  permission_denials: [], uuid: "r1", session_id: "sess-exit" });
-			process.exit(0);
+			if (!initSent) {
+				initSent = true;
+				send({ type: "system", subtype: "init", protocol_version: "1.4.0", capabilities: [], commands: [],
+				  session_id: "sess-exit", model: "auto", permissionMode: wirePerm, qodercli_version: "1.2.7" });
+			}
+			setTimeout(function () {
+				send({ type: "result", subtype: "success", is_error: false, result: "EXITED_ANSWER", duration_ms: 1,
+				  duration_api_ms: 1, num_turns: 1, stop_reason: "end_turn", total_cost_usd: 0, usage: {}, modelUsage: {},
+				  permission_denials: [], uuid: "r1", session_id: "sess-exit" });
+				process.exit(0);
+			}, 25);
 		}
 	}
 });
@@ -281,6 +302,13 @@ async function settleTask(taskId: string): Promise<void> {
 	assert.notEqual(state, "running", `${taskId} was still running after 20s`);
 }
 
+async function waitForQoderSteer(taskId: string): Promise<void> {
+	await waitUntil("qoder init version known for steering", async () => {
+		const status = await call("external_agent_status", { taskId });
+		return /external_agent_steer while running/.test(resultText(status));
+	});
+}
+
 async function startQoder(cwd: string): Promise<string> {
 	const started = await call("external_agent_start", { agent: "qoder", task: `inspect ${cwd}`, mode: "readonly", cwd, notify: "off" });
 	return started.details.task.taskId;
@@ -317,6 +345,7 @@ test("w3: relay injects the source answer into a running session as an envelope"
 		const sourceId = source.details.task.taskId;
 		await settleTask(sourceId);
 		const targetId = await startQoder(dir);
+		await waitForQoderSteer(targetId);
 		await waitUntil("the target's first turn", () => turnInputs(logFile).length > 0);
 
 		const relayed = await call("external_agent_follow_up", { taskId: targetId, message: "", fromTaskId: sourceId, purpose: "challenge" });
@@ -376,6 +405,7 @@ test("w3: the receipt hash matches the bytes that arrived, and offset/length cho
 		const sourceId = source.details.task.taskId;
 		await settleTask(sourceId);
 		const targetId = await startQoder(dir);
+		await waitForQoderSteer(targetId);
 		await waitUntil("the target's first turn", () => turnInputs(logFile).length > 0);
 
 		const relayed = await call("external_agent_follow_up", {
@@ -567,6 +597,7 @@ test("w3: an unarchived answer is selected by bytes, on character boundaries", a
 		await settleTask(sourceId);
 		assert.doesNotMatch(resultText(await call("external_agent_status", { taskId: sourceId })), /answer archived:/, "kept inline");
 		const targetId = await startQoder(dir);
+		await waitForQoderSteer(targetId);
 		await waitUntil("the target's first turn", () => turnInputs(logFile).length > 0);
 
 		// Byte 3 is the tail of the second α, so a window opened there starts at byte 4 instead.

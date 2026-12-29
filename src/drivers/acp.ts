@@ -1,13 +1,10 @@
 /**
- * ACP over stdio (reasonix, codebuddy, dsh, kimi).
+ * ACP over stdio (codebuddy, dsh, kimi).
  *
- * reasonix initialize advertises _meta["reasonix.io"].sessionSteer.method; read
- * the advertised name, never hardcode it. `--acp` accepts --model but rejects
- * --permission-mode and --effort (verified v1.38.1: "flag provided but not
- * defined"), so permissions are answered over session/request_permission and
- * effort cannot be forwarded. codebuddy is plain ACP: steering is a second
- * session/prompt on the active session. dsh spells the same entry point as a
- * profile (`--profile acp`, verified 0.2.1-rc.2) followed by `--patch` and its
+ * Vendor-advertised `_meta.*.sessionSteer.method` is read when present.
+ * codebuddy steers via its `session/steer` RPC with `contentBlocks`. dsh spells
+ * the same entry point as a profile (`--profile acp`, verified 0.2.1-rc.2)
+ * followed by `--patch` and its
  * permission overlay; ACP allows one prompt in flight, so dsh is follow-up-only.
  * kimi spells it as a subcommand (`kimi acp`,
  * verified against kimi-code 2.0.2): four modes (default/plan/auto/yolo), a
@@ -33,7 +30,7 @@ import {
 } from "./base.ts";
 
 // ---------------------------------------------------------------------------
-// ACP (reasonix, codebuddy, dsh, kimi)
+// ACP (codebuddy, dsh, kimi)
 // ---------------------------------------------------------------------------
 
 /** One config option session/new advertised for the new session. */
@@ -100,8 +97,8 @@ export interface AcpDialect {
 	 * OPT-IN: everything the dialect must settle on the session between
 	 * session/new and the first prompt — the mode (kimi: session/set_mode),
 	 * effort and model (both: session/set_config_option). Unset means the driver
-	 * sends nothing in that window, which is what reasonix and codebuddy do: the
-	 * timing is the driver's, the wire calls are the dialect's.
+	 * sends nothing in that window: the timing is the driver's, the wire calls
+	 * are the dialect's.
 	 *
 	 * A rejection fails the session start with the CLI's own error, so a turn
 	 * never runs at a mode, effort or model the caller did not ask for. The one
@@ -133,11 +130,37 @@ export interface AcpDialect {
 	sessionNewHint?: (err: Error) => string | undefined;
 	/**
 	 * Whether mid-run guidance can be delivered as a second session/prompt on
-	 * the active session. Default true for codebuddy. kimi and dsh reject a
-	 * concurrent prompt and advertise no steer method, so claiming acceptance
-	 * there would report guidance that was never delivered.
+	 * the active session when no steerExtension, steerRpc or advertised vendor
+	 * method handles it. kimi and dsh reject a concurrent prompt, so claiming
+	 * acceptance there would report guidance that was never delivered.
 	 */
 	steerViaConcurrentPrompt?: boolean;
+	/**
+	 * Dialect-specific steer RPC (e.g. codebuddy `session/steer` with
+	 * `contentBlocks` and `{steered: boolean}` reply). Checked after
+	 * `steerExtension` and before any advertised vendor method or concurrent
+	 * `session/prompt` fallback; never falls back to a concurrent prompt.
+	 */
+	steerRpc?: {
+		method: string;
+		buildParams(message: string): Record<string, unknown>;
+		parseResponse(res: unknown, message: string): SteerResult;
+	};
+	/**
+	 * Vendor steering extension with its own advertisement check and response
+	 * parser (e.g. kimi `_session/steering` gated on top-level
+	 * `initialize._meta.steering.supported === true`). When declared, steer is
+	 * refused via `steerUnavailableReason` until `isSupported(init)` is true and
+	 * never falls back to a concurrent `session/prompt`.
+	 */
+	steerExtension?: {
+		method: string;
+		isSupported(init: unknown): boolean;
+		unsupportedReason: string;
+		parseResponse(res: unknown): SteerResult;
+	};
+	/** Advertise `clientCapabilities.session.notices = {}` so notices arrive as warning updates instead of message chunks. */
+	sessionNotices?: boolean;
 }
 
 /** The ACP entry flag every dialect but dsh uses. */
@@ -155,6 +178,7 @@ export const ACP_METHODS = {
 	sessionPrompt: "session/prompt",
 	sessionCancel: "session/cancel",
 	sessionSetConfigOption: "session/set_config_option",
+	sessionSteer: "session/steer",
 	requestPermission: "session/request_permission",
 } as const;
 
@@ -167,10 +191,20 @@ function extractMetaError(meta: unknown): string | undefined {
 	if (!meta || typeof meta !== "object") return undefined;
 	const record = meta as Record<string, unknown>;
 	const raw = record["codebuddy.ai/errorMessage"] ?? record.errorMessage ?? record.error;
+	if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+		const inner = (raw as { message?: unknown }).message;
+		return typeof inner === "string" && inner.trim() ? inner.slice(0, 500) : undefined;
+	}
 	if (typeof raw !== "string" || !raw.trim()) return undefined;
 	try {
-		const inner = JSON.parse(raw) as { message?: unknown };
-		if (typeof inner.message === "string" && inner.message.trim()) return inner.message.slice(0, 500);
+		const inner: unknown = JSON.parse(raw);
+		if (inner && typeof inner === "object" && !Array.isArray(inner)) {
+			const message = (inner as { message?: unknown }).message;
+			if (typeof message === "string" && message.trim()) return message.slice(0, 500);
+			return undefined;
+		}
+		if (typeof inner === "string" && inner.trim()) return inner.slice(0, 500);
+		return raw.slice(0, 500);
 	} catch {
 		/* not JSON-encoded; use as-is */
 	}
@@ -204,6 +238,7 @@ export class AcpDriver extends BaseSessionDriver implements SessionDriver {
 
 	private sessionId: string | undefined;
 	private steerMethod: string | undefined;
+	private initResult: unknown;
 	private activePromptId: number | undefined;
 	private messageBuffer = "";
 	private thoughtBuffer = "";
@@ -247,16 +282,13 @@ export class AcpDriver extends BaseSessionDriver implements SessionDriver {
 	}
 
 	async start(input: SessionStartInput): Promise<void> {
-		// Readonly fail-safe only: since the settings-based readonly design
-		// (codebuddy: --permission-mode default + --settings deny rules + Bash
-		// hook), a permission request should never reach this driver at all —
-		// rule-layer denies happen silently inside codebuddy. "reject" stays as
-		// the backstop for dialects without settings enforcement, and for a
-		// first-tier harness — reasonix — it is the ONLY confinement, which is
-		// why the receipt names it rather than a harness boundary: it bites only
-		// while that CLI boots in Ask (≤1.38.7; docs/adapters.md). Note that
-		// rejecting a codebuddy ACP request cancels the whole turn, which is
-		// exactly why readonly moved off plan mode.
+		// Readonly fail-safe only: codebuddy readonly combines --permission-mode
+		// dontAsk, --settings allow/deny rules and a PreToolUse Bash hook, so
+		// expected denies are silent soft tool denials inside codebuddy. "reject"
+		// stays as the fail-closed backstop for stray asks (and other dialects
+		// without settings enforcement): on ordinary CodeBuddy stdio selecting
+		// reject still aborts the prompt turn, which finishTurn classifies via
+		// _meta errorMessage when CodeBuddy reports a permission denial.
 		this.autoPermission = (this.dialect.failClosedPermissionModes ?? ["readonly"]).includes(input.mode) ? "reject" : "allow";
 		// The dialect's prepare hook runs before the spawn: a dialect that cannot
 		// provision what its process needs (dsh: the permission overlay that pins its
@@ -276,11 +308,16 @@ export class AcpDriver extends BaseSessionDriver implements SessionDriver {
 			ACP_METHODS.initialize,
 			{
 				protocolVersion: 1,
-				clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
+				clientCapabilities: {
+					fs: { readTextFile: false, writeTextFile: false },
+					terminal: false,
+					...(this.dialect.sessionNotices ? { session: { notices: {} } } : {}),
+				},
 				clientInfo: { name: "pi-external-agent", version: "1.0" },
 			},
 			HANDSHAKE_TIMEOUT_MS,
 		);
+		this.initResult = init;
 
 		// The steer method is advertised, not fixed: take it from whichever
 		// vendor namespace offers one, so a rename cannot break us silently.
@@ -380,13 +417,51 @@ export class AcpDriver extends BaseSessionDriver implements SessionDriver {
 	async cancel(): Promise<void> {
 		if (!this.sessionId || !this.alive) return;
 		// Best effort; the caller's SIGTERM backstop covers dialects where cancel
-		// is unimplemented. (reasonix v1.38.1 DOES honor it — verified 2026-09-08:
-		// the turn settled as cancelled ~0.2s after the notification.)
+		// is unimplemented.
 		this.notify(ACP_METHODS.sessionCancel, { sessionId: this.sessionId });
+	}
+
+	get steerUnavailableReason(): string | undefined {
+		if (!this.dialect.steerExtension) return undefined;
+		return this.dialect.steerExtension.isSupported(this.initResult)
+			? undefined
+			: this.dialect.steerExtension.unsupportedReason;
+	}
+
+	override async steer(message: string): Promise<SteerResult> {
+		if (this.steerUnavailableReason) return { accepted: false, reason: this.steerUnavailableReason };
+		return super.steer(message);
 	}
 
 	protected async sendSteer(message: string): Promise<SteerResult> {
 		if (!this.sessionId) return { accepted: false, reason: `no ${this.dialect.id} session` };
+
+		if (this.dialect.steerExtension) {
+			if (!this.active) return { accepted: false, reason: "no turn is currently running" };
+			try {
+				const res = await this.request(
+					this.dialect.steerExtension.method,
+					{ sessionId: this.sessionId, prompt: [{ type: "text", text: message }] },
+					COMMAND_TIMEOUT_MS,
+				);
+				return this.dialect.steerExtension.parseResponse(res);
+			} catch (err) {
+				return { accepted: false, reason: err instanceof Error ? err.message : String(err) };
+			}
+		}
+
+		if (this.dialect.steerRpc) {
+			try {
+				const res = await this.request(
+					this.dialect.steerRpc.method,
+					{ sessionId: this.sessionId, ...this.dialect.steerRpc.buildParams(message) },
+					COMMAND_TIMEOUT_MS,
+				);
+				return this.dialect.steerRpc.parseResponse(res, message);
+			} catch (err) {
+				return { accepted: false, reason: err instanceof Error ? err.message : String(err) };
+			}
+		}
 
 		if (this.steerMethod) {
 			try {
@@ -439,11 +514,12 @@ export class AcpDriver extends BaseSessionDriver implements SessionDriver {
 			.catch((err: Error) => {
 				if (id !== this.activePromptId) return;
 				this.activePromptId = undefined;
+				this.flushTurnBuffers();
 				this.settle({ status: "failed", error: err.message });
 			});
 	}
 
-	private finishTurn(stopReason: unknown, meta?: unknown): void {
+	private flushTurnBuffers(): void {
 		// Chunks are incremental; emit one assembled message so callers never
 		// see the answer shredded into per-token events.
 		if (this.messageBuffer.trim()) this.emit({ kind: "message", text: this.messageBuffer.trim() });
@@ -451,21 +527,40 @@ export class AcpDriver extends BaseSessionDriver implements SessionDriver {
 			this.emit({ kind: "reasoning", text: this.thoughtBuffer.trim().slice(0, MAX_THOUGHT_CHARS) });
 		}
 		this.resetTurnBuffers();
+	}
+
+	private finishTurn(stopReason: unknown, meta?: unknown): void {
+		this.flushTurnBuffers();
 		// ACP stop reasons: end_turn / max_tokens / max_turn_requests / refusal /
-		// cancelled. codebuddy reports quota and model failures as a SUCCESSFUL
-		// prompt response with stopReason "refusal" and the real error buried in
-		// _meta["codebuddy.ai/errorMessage"] (observed 2026-09-08: 429 quota as
-		// stopReason refusal, zero assistant chunks). Mapping that to "done"
-		// would report a dead run as a completed one with an empty answer.
+		// cancelled. CodeBuddy 2.192 can report provider/model failures as
+		// refusal, or as end_turn with _meta errorMessage, and permission-denial
+		// aborts as cancelled with "Permission denied for tool(s): ..." in
+		// _meta errorMessage — none of those is a caller cancel or a clean done.
+		const metaRecord = meta && typeof meta === "object" ? (meta as Record<string, unknown>) : undefined;
+		const metaDetail = extractMetaError(meta);
 		if (stopReason === "cancelled") {
-			this.settle({ status: "cancelled" });
+			if (metaDetail && metaDetail.startsWith("Permission denied for tool")) {
+				this.emit({ kind: "error", text: metaDetail });
+				this.settle({ status: "failed", error: metaDetail });
+			} else {
+				this.settle(metaDetail ? { status: "cancelled", error: metaDetail } : { status: "cancelled" });
+			}
 			return;
 		}
-		if (stopReason === "refusal") {
-			const detail = extractMetaError(meta) ?? "agent refused (no detail)";
-			this.emit({ kind: "error", text: detail });
-			this.settle({ status: "failed", error: detail });
-			return;
+		if (stopReason === "refusal" || (stopReason === "end_turn" && metaDetail)) {
+			const providerRefusal =
+				metaRecord?.["codebuddy.ai/providerRefusal"] === true
+					? `provider refusal (finishReason=${String(metaRecord["codebuddy.ai/finishReason"] ?? "unknown")})`
+					: undefined;
+			const detail = metaDetail ?? providerRefusal ?? (stopReason === "refusal" ? "agent refused (no detail)" : undefined);
+			if (detail) {
+				this.emit({ kind: "error", text: detail });
+				this.settle({ status: "failed", error: detail });
+				return;
+			}
+		}
+		if (stopReason === "max_tokens" || stopReason === "max_turn_requests") {
+			this.emit({ kind: "warning", text: `turn stopped at ${stopReason}; final answer may be truncated` });
 		}
 		this.settle({ status: "done" });
 	}
@@ -482,10 +577,16 @@ export class AcpDriver extends BaseSessionDriver implements SessionDriver {
 			return;
 		}
 		const options: any[] = Array.isArray(msg.params?.options) ? msg.params.options : [];
+		const hasId = (o: any) => Boolean(o && typeof o.optionId === "string" && o.optionId.length > 0);
 		if (this.autoPermission === "reject") {
-			const reject = options.find(
-				(o) => (o?.kind === "reject_once" || o?.kind === "reject_always") && typeof o?.optionId === "string" && o.optionId.length > 0,
-			);
+			const reject =
+				options.find((o) => hasId(o) && o.optionId === "reject") ??
+				options.find(
+					(o) => hasId(o) && (o.kind === "reject_once" || o.kind === "reject_always") && o.optionId !== "reject_and_exit_plan",
+				) ??
+				options.find(
+					(o) => hasId(o) && typeof o.kind === "string" && o.kind.startsWith("reject") && o.optionId !== "reject_and_exit_plan",
+				);
 			if (reject) {
 				this.respond(msg.id, { outcome: { outcome: "selected", optionId: reject.optionId } });
 				return;
@@ -493,9 +594,13 @@ export class AcpDriver extends BaseSessionDriver implements SessionDriver {
 			this.respond(msg.id, { outcome: { outcome: "cancelled" } });
 			return;
 		}
+		// Prefer allow_once over allow_always: allow_always grants session-wide reuse.
 		const chosen =
-			options.find((o) => typeof o?.kind === "string" && o.kind.startsWith("allow")) ??
-			options.find((o) => typeof o?.optionId === "string" && o.optionId.toLowerCase().includes("allow")) ??
+			options.find((o) => hasId(o) && o.kind === "allow_once") ??
+			options.find((o) => hasId(o) && o.optionId === "allow") ??
+			options.find((o) => hasId(o) && typeof o.kind === "string" && o.kind.startsWith("allow")) ??
+			options.find((o) => hasId(o) && o.optionId.toLowerCase().includes("allow") && o.optionId !== "allow_always") ??
+			options.find((o) => hasId(o) && o.optionId.toLowerCase().includes("allow")) ??
 			options[0];
 		if (!chosen) {
 			this.respondError(msg.id, "no permission option available");
@@ -512,6 +617,15 @@ export class AcpDriver extends BaseSessionDriver implements SessionDriver {
 			case "agent_message_chunk": {
 				const content = update.content;
 				if (content?.type === "text" && typeof content.text === "string") this.messageBuffer += content.text;
+				return;
+			}
+			case "notice": {
+				const text =
+					[update.title, update.description]
+						.filter((s): s is string => typeof s === "string" && s.length > 0)
+						.join(": ")
+						.slice(0, 300) || "session notice";
+				this.emit({ kind: "warning", text });
 				return;
 			}
 			case "agent_thought_chunk": {

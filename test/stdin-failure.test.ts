@@ -9,7 +9,9 @@ import { SESSION_DRIVERS, type TurnOutcome } from "../src/drivers/index.ts";
 const CLOSED_STDIN_MOCK = `#!/usr/bin/env node
 const fs = require("node:fs");
 fs.closeSync(0);
-process.stdout.write(JSON.stringify({type:"system",subtype:"init",qodercli_version:"1.1.49"}) + "\\n");
+process.stdout.write(JSON.stringify({type:"system",subtype:"init",permissionMode:"dontAsk",qodercli_version:"1.2.7"}) + "\\n");
+// Trigger a driver stdin write after fd 0 was closed so the pipe reports EPIPE.
+process.stdout.write(JSON.stringify({type:"control_request",request_id:"stdin-probe",request:{subtype:"can_use_tool",tool_name:"Read",input:{}}}) + "\\n");
 setInterval(() => {}, 1000);
 `;
 

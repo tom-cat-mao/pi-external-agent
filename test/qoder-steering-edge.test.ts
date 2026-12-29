@@ -9,6 +9,8 @@ import type { AgentEvent, Mode } from "../src/adapters.ts";
 interface EdgeScenario {
 	bootExit?: number;
 	boot?: unknown[];
+	initVersion?: string | null;
+	permissionMode?: string;
 	turns?: unknown[][];
 	steer?: unknown[];
 	control?: Record<string, unknown[]>;
@@ -27,9 +29,17 @@ function send(frame) {
   process.stdout.write(JSON.stringify(frame) + "\\n");
 }
 if (typeof scenario.bootExit === "number") process.exit(scenario.bootExit);
-for (const frame of (scenario.boot || [{ type: "system", subtype: "init", session_id: "sess-1", capabilities: ["interrupt_cancel_queued_v1"], qodercli_version: "1.1.49" }])) send(frame);
+const pmIdx = process.argv.indexOf("--permission-mode");
+const pmArg = pmIdx >= 0 ? process.argv[pmIdx + 1] : "default";
+const wirePerm = pmArg === "dont_ask" ? "dontAsk" : pmArg === "accept_edits" ? "acceptEdits"
+               : pmArg === "bypass_permissions" ? "bypassPermissions" : "default";
+const initFrame = { type: "system", subtype: "init", session_id: "sess-1", capabilities: ["interrupt_cancel_queued_v1"],
+  model: "auto", permissionMode: scenario.permissionMode !== undefined ? scenario.permissionMode : wirePerm,
+  qodercli_version: scenario.initVersion === undefined ? "1.2.7" : scenario.initVersion };
+if (scenario.initVersion === null) delete initFrame.qodercli_version;
 let buffer = "";
 let turnIndex = 0;
+let initSent = false;
 let lastSteerUuid = "";
 process.stdin.setEncoding("utf8");
 process.stdin.on("data", function (chunk) {
@@ -46,21 +56,50 @@ process.stdin.on("data", function (chunk) {
       const steer = msg.shouldQuery === false;
       if (steer) lastSteerUuid = msg.uuid || "";
       rec({ kind: steer ? "steer" : "input", text: text, uuid: msg.uuid, priority: msg.priority, shouldQuery: msg.shouldQuery });
-      const frames = steer ? (scenario.steer || []) : ((scenario.turns || [])[turnIndex++] || []);
-      for (const frame of frames) {
-        if (steer && frame && typeof frame === "object" && typeof frame.$exit !== "number") {
-          send(JSON.parse(JSON.stringify(frame).split("__STEER_UUID__").join(lastSteerUuid)));
-        } else send(frame);
+      const sendFrames = function (frames, isSteer) {
+        for (const frame of frames) {
+          if (isSteer && frame && typeof frame === "object" && typeof frame.$exit !== "number") {
+            send(JSON.parse(JSON.stringify(frame).split("__STEER_UUID__").join(lastSteerUuid)));
+          } else send(frame);
+        }
+      };
+      if (steer) {
+        sendFrames(scenario.steer || [], true);
+      } else if (!initSent) {
+        initSent = true;
+        if (Array.isArray(scenario.boot)) {
+          sendFrames(scenario.boot, false);
+          rec({ kind: "init-sent" });
+          setTimeout(function () { sendFrames((scenario.turns || [])[turnIndex++] || [], false); }, 20);
+        } else {
+          send(initFrame);
+          rec({ kind: "init-sent" });
+          setTimeout(function () { sendFrames((scenario.turns || [])[turnIndex++] || [], false); }, 20);
+        }
+      } else {
+        sendFrames((scenario.turns || [])[turnIndex++] || [], false);
       }
       continue;
     }
     if (msg && msg.type === "control_request") {
       const subtype = msg.request && (msg.request.subtype || msg.request.type);
       rec({ kind: "control_request", subtype: subtype, requestId: msg.request_id, request: msg.request });
-      for (const frame of ((scenario.control || {})[subtype] || [])) {
-        if (frame && typeof frame === "object" && typeof frame.$exit !== "number") {
-          send(JSON.parse(JSON.stringify(frame).split("__REQUEST_ID__").join(msg.request_id)));
-        } else send(frame);
+      const scripted = (scenario.control || {})[subtype];
+      if (scripted) {
+        for (const frame of scripted) {
+          if (frame && typeof frame === "object" && typeof frame.$exit !== "number") {
+            send(JSON.parse(JSON.stringify(frame).split("__REQUEST_ID__").join(msg.request_id)));
+          } else send(frame);
+        }
+      } else if (subtype === "initialize") {
+        send({ type: "control_response", response: { subtype: "error", request_id: msg.request_id,
+          error: "unsupported_request", error_code: "unsupported_request" } });
+      } else if (subtype === "interrupt") {
+        send({ type: "control_response", response: { subtype: "success", request_id: msg.request_id,
+          response: { still_queued: [], cancelled: [] } } });
+      } else if (subtype === "cancel_async_message") {
+        send({ type: "control_response", response: { subtype: "success", request_id: msg.request_id,
+          response: { cancelled: true } } });
       }
       continue;
     }
@@ -164,16 +203,17 @@ async function spawnEdge(input: { mode: Mode; scenario?: EdgeScenario; task?: st
 	return { driver, events, turns, exits, logs: () => readJsonl(logFile), argv: () => readJsonl(argvFile) };
 }
 
-test("qoder edge: boot sends the SDK initialize control request before the first user message", async () => {
+test("qoder edge: boot sends no initialize control request and receives system/init lazily after the first user message", async () => {
 	const harness = await spawnEdge({ mode: "yolo", scenario: { turns: [[RESULT_OK("hello")]] } });
 	try {
 		await waitFor(() => harness.turns.length === 1, "first turn");
-		const initializes = harness.logs().filter((entry) => entry.kind === "control_request" && entry.subtype === "initialize");
-		assert.equal(
-			initializes.length,
-			1,
-			"the SDK sends an initialize control_request before the first user message",
-		);
+		const logs = harness.logs();
+		const initializes = logs.filter((entry) => entry.kind === "control_request" && entry.subtype === "initialize");
+		assert.equal(initializes.length, 0, "HeadlessSession rejects initialize on 1.2.7, so the driver must not send it");
+		const inputIndex = logs.findIndex((entry) => entry.kind === "input");
+		const initIndex = logs.findIndex((entry) => entry.kind === "init-sent");
+		assert.notEqual(inputIndex, -1);
+		assert.ok(initIndex > inputIndex, "system/init follows the first user message");
 	} finally {
 		harness.driver.kill();
 	}
