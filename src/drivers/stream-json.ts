@@ -13,11 +13,13 @@
  * bypassPermissions.
  *
  * qoder: the same framing with a version gate on mid-run steering
- * (qodercli stable >= 1.1.49) and a permission-mode argv the driver builds.
+ * (qodercli stable >= 1.2.6) and a permission-mode argv the driver builds.
+ * Qoder 1.2.7 HeadlessSession has no `initialize` control request and emits
+ * system/init lazily after the first user message.
  */
 
 import { randomUUID } from "node:crypto";
-import { ADAPTERS, qoderPermissionArgs, type AgentEvent, type Mode } from "../adapters.ts";
+import { ADAPTERS, qoderEffortArg, qoderPermissionArgs, type AgentEvent, type Mode } from "../adapters.ts";
 import {
 	COMMAND_TIMEOUT_MS,
 	HANDSHAKE_TIMEOUT_MS,
@@ -536,11 +538,11 @@ interface ClaudeControlWaiter {
 const QODER_INIT_TIMEOUT_MS = 120_000;
 const QODER_CANCEL_TIMEOUT_MS = 5_000;
 const QODER_SYNTHETIC_MODEL = "<synthetic>";
-const QODER_STEER_BASELINE = "1.1.49";
-const QODER_STEER_BASELINE_PARTS = [1, 1, 49];
+const QODER_STEER_BASELINE = "1.2.6";
+const QODER_STEER_BASELINE_PARTS = [1, 2, 6];
 const QODER_STEER_REFUSAL =
-	"Mid-run steering is refused rather than sent, because this CLI generation may not honour the shouldQuery contract a steer relies on. " +
-	"The baseline is the release our documented SDK pairing targets, not a vendor-stated minimum. " +
+	"Mid-run steering over -p --input-format stream-json needs qodercli's concurrent stream-input pump (verified in 1.2.6 and 1.2.7); older 1.2.x builds ignore control/non-user stdin lines until the active turn ends. " +
+	"The baseline is our verified channel minimum, not a vendor-stated minimum. " +
 	"Follow-up, status and stop still work; install a newer qodercli and dispatch a new task to steer.";
 
 function qoderStableVersion(value: unknown): number[] | undefined {
@@ -581,6 +583,23 @@ function qoderApiErrorText(record: any): string | undefined {
 	return (wrapped?.[1] ?? text).trim() || undefined;
 }
 
+const QODER_WIRE_PERMISSION_MODE: Record<Mode, string> = {
+	readonly: "dontAsk",
+	write: "acceptEdits",
+	yolo: "bypassPermissions",
+};
+const QODER_PUBLIC_EFFORTS = new Set(["off", "low", "medium", "high", "xhigh", "max"]);
+const QODER_ERROR_SUBTYPES = new Set([
+	"error_during_execution",
+	"error_max_turns",
+	"error_max_budget_usd",
+	"error_max_structured_output_retries",
+]);
+
+interface QoderSteerState {
+	started: boolean;
+}
+
 export class QoderStreamJsonDriver extends StdioProcess implements SessionDriver {
 	readonly cwdForwardedToCli = false;
 	readonly stdinFormat = "stream-json";
@@ -588,15 +607,21 @@ export class QoderStreamJsonDriver extends StdioProcess implements SessionDriver
 	private readonly eventCbs: Array<(event: AgentEvent) => void> = [];
 	private readonly turnEndCbs: Array<(outcome: TurnOutcome) => void> = [];
 	private readonly controlWaiters = new Map<string, QoderControlWaiter>();
-	private readonly steers = new Set<string>();
+	private readonly steers = new Map<string, QoderSteerState>();
 	private active = false;
 	private cancelRequested = false;
 	private turnStarted = false;
+	private booting = false;
 	private bootFailure: string | undefined;
 	private truncated = false;
 	private initVersion: string | undefined;
 	private modelSeen: string | undefined;
 	private contextWindowSeen: number | undefined;
+	private mode: Mode = "yolo";
+	private expectedPermissionMode = QODER_WIRE_PERMISSION_MODE.yolo;
+	private initResolve: (() => void) | undefined;
+	private initReject: ((err: Error) => void) | undefined;
+	private controlSeq = 0;
 
 	get currentModel(): string | undefined {
 		return this.modelSeen;
@@ -604,12 +629,6 @@ export class QoderStreamJsonDriver extends StdioProcess implements SessionDriver
 	get contextWindow(): number | undefined {
 		return this.contextWindowSeen;
 	}
-	private initializeVersion: string | undefined;
-	private mode: Mode = "yolo";
-	private initResolve: (() => void) | undefined;
-	private initReject: ((err: Error) => void) | undefined;
-	private controlSeq = 0;
-
 	get steerUnavailableReason(): string | undefined {
 		return this.steerBlock();
 	}
@@ -625,43 +644,54 @@ export class QoderStreamJsonDriver extends StdioProcess implements SessionDriver
 	buildArgv(input: SessionStartInput): string[] {
 		const argv = ["-p", "--output-format", "stream-json", "--input-format", "stream-json", ...qoderPermissionArgs(input.mode)];
 		if (input.model) argv.push("--model", input.model);
-		if (input.effort) argv.push("--reasoning-effort", input.effort);
+		if (input.effort) {
+			if (!QODER_PUBLIC_EFFORTS.has(input.effort)) {
+				throw new Error(`qoder does not support reasoning effort "${input.effort}" (supported: off, low, medium, high, xhigh, max)`);
+			}
+			argv.push("--reasoning-effort", qoderEffortArg(input.effort));
+		}
 		return argv;
 	}
 
 	async start(input: SessionStartInput): Promise<void> {
 		this.mode = input.mode;
+		this.expectedPermissionMode = QODER_WIRE_PERMISSION_MODE[input.mode];
+		// Validate argv (including effort vocabulary) before spawning.
+		const argv = this.buildArgv(input);
 		const ready = this.awaitInit();
-		this.spawnProcess(ADAPTERS.qoder.bin, this.buildArgv(input), input.cwd);
-		void this
-			.controlRequest(
-				{
-					type: "initialize",
-					subtype: "initialize",
-					modelPolicyProvider: false,
-					supportsCatalogReadyInitialize: false,
-					supportsAvailableModelsUpdate: false,
-					supportsCommandsChanged: false,
-				},
-				QODER_INIT_TIMEOUT_MS,
-			)
-			.then((response: any) => {
-				if (response?.subtype === "error") {
-					if (this.initResolve) this.failBoot(`qoder rejected the initialize request: ${String(response.error ?? "unknown error")}`);
-					return;
-				}
-				const announced = response?.response?.qodercli_version;
-				if (typeof announced === "string") this.initializeVersion = announced;
-				this.initResolve?.();
-			})
-			.catch(() => undefined);
-		await ready;
-		if (this.bootFailure) throw new Error(`qoder failed before the first turn: ${this.bootFailure}`);
-		if (!this.alive) throw new Error(this.spawnError ?? "the qoder session exited before the first turn");
-		if (this.cancelRequested) return;
+		// 1.2.7 HeadlessSession does NOT support the `initialize` control request (returns unsupported_request)
+		// and emits system/init lazily only after the first user input triggers runStreamInitialization().
+		this.booting = true;
+		this.spawnProcess(ADAPTERS.qoder.bin, argv, input.cwd);
 		this.turnStarted = true;
 		this.markActive();
 		this.sendUserMessage(input.task);
+		try {
+			await ready;
+		} catch (error) {
+			this.booting = false;
+			if (this.cancelRequested) {
+				this.active = false;
+				this.kill();
+				return;
+			}
+			this.kill();
+			throw error instanceof Error ? error : new Error(String(error));
+		}
+		this.booting = false;
+		if (this.bootFailure) {
+			this.active = false;
+			this.kill();
+			throw new Error(`qoder failed before the first turn: ${this.bootFailure}`);
+		}
+		if (!this.alive) {
+			this.active = false;
+			throw new Error(this.spawnError ?? "the qoder session exited before the first turn completed session init");
+		}
+		if (this.cancelRequested) {
+			this.active = false;
+			this.kill();
+		}
 	}
 
 	private awaitInit(): Promise<void> {
@@ -682,7 +712,7 @@ export class QoderStreamJsonDriver extends StdioProcess implements SessionDriver
 				reject(err);
 			};
 			timer = setTimeout(() => {
-				this.initReject?.(new Error(`qoder: no system/init handshake within ${Math.round(QODER_INIT_TIMEOUT_MS / 1000)}s`));
+				this.initReject?.(new Error(`qoder: no system/init record within ${Math.round(QODER_INIT_TIMEOUT_MS / 1000)}s of first user message`));
 			}, QODER_INIT_TIMEOUT_MS);
 			timer.unref?.();
 		});
@@ -691,6 +721,7 @@ export class QoderStreamJsonDriver extends StdioProcess implements SessionDriver
 	async followUp(message: string): Promise<void> {
 		if (!this.alive) throw new Error("the qoder session process is gone");
 		if (this.active) throw new Error("a turn is still running; use external_agent_steer instead");
+		this.cancelUnstartedSteers();
 		this.cancelRequested = false;
 		this.markActive();
 		this.sendUserMessage(message);
@@ -701,19 +732,20 @@ export class QoderStreamJsonDriver extends StdioProcess implements SessionDriver
 		if (!this.alive) return { accepted: false, reason: "the qoder session process is gone" };
 		const blocked = this.steerBlock();
 		if (blocked) return { accepted: false, reason: `${blocked}. ${QODER_STEER_REFUSAL}` };
-		this.steers.add(this.sendUserMessage(message, { priority: "next", shouldQuery: false }));
+		const uuid = this.sendUserMessage(message, { priority: "next", shouldQuery: false });
+		this.steers.set(uuid, { started: false });
 		return {
 			accepted: true,
 			note:
-				"sent with priority next and shouldQuery false: queued for the next step boundary of the active turn, not confirmed applied. " +
-				"It never interrupts and never starts a turn of its own, so guidance that misses this turn stays as context for the next user message.",
+				"sent with priority next: eligible for injection at the next model step boundary of the active turn, not confirmed applied. " +
+				"It never interrupts with priority now. Guidance arriving after the turn's last queue drain is cancelled via cancel_async_message at turn end where supported.",
 		};
 	}
 
 	private steerBlock(): string | undefined {
-		const announced = this.initializeVersion ?? this.initVersion;
+		const announced = this.initVersion;
 		if (announced === undefined) {
-			return `qoder announced no qodercli_version in its system/init record or initialize response, so the ${QODER_STEER_BASELINE} steering baseline cannot be confirmed`;
+			return `qoder announced no qodercli_version in its system/init record, so the ${QODER_STEER_BASELINE} steering baseline cannot be confirmed`;
 		}
 		const parts = qoderStableVersion(announced);
 		if (!parts) {
@@ -726,7 +758,18 @@ export class QoderStreamJsonDriver extends StdioProcess implements SessionDriver
 	async cancel(): Promise<void> {
 		if (!this.alive) return;
 		this.cancelRequested = true;
-		await this.controlRequest({ type: "interrupt", subtype: "interrupt" }, QODER_CANCEL_TIMEOUT_MS, "interrupt").catch(() => undefined);
+		const beforeInit = this.booting;
+		await this.controlRequest(
+			{ type: "interrupt", subtype: "interrupt", cancel_queued: true },
+			QODER_CANCEL_TIMEOUT_MS,
+			"interrupt",
+		).catch(() => undefined);
+		if (beforeInit || this.booting) {
+			// Lazy-init session may not have opened its session yet; terminate so no model turn runs.
+			this.active = false;
+			this.initReject?.(new Error("qoder start cancelled before session init"));
+			this.kill();
+		}
 	}
 
 	protected override onProcessExit(): void {
@@ -759,6 +802,20 @@ export class QoderStreamJsonDriver extends StdioProcess implements SessionDriver
 		if (obj.type === "system" && obj.subtype === "init") {
 			if (typeof obj.qodercli_version === "string") this.initVersion = obj.qodercli_version;
 			if (typeof obj.model === "string" && obj.model && obj.model !== QODER_SYNTHETIC_MODEL) this.modelSeen = obj.model;
+			// system/init.permissionMode is camelCase (kwe enum: default|acceptEdits|bypassPermissions|plan|dontAsk|auto).
+			if (obj.permissionMode !== this.expectedPermissionMode) {
+				const detail = `qoder session init reported permissionMode ${JSON.stringify(obj.permissionMode)}, expected ${JSON.stringify(this.expectedPermissionMode)} for ${this.mode} mode (refusing to run under a fallback permission mode)`;
+				if (this.booting) {
+					this.failBoot(detail);
+					this.active = false;
+					this.kill();
+				} else {
+					this.emit({ kind: "error", text: detail });
+					this.settle({ status: "failed", error: detail });
+					this.kill();
+				}
+				return;
+			}
 			this.initResolve?.();
 			return;
 		}
@@ -770,7 +827,7 @@ export class QoderStreamJsonDriver extends StdioProcess implements SessionDriver
 			else if (Array.isArray(obj.message?.content)) this.truncated = false;
 			if (obj.isApiErrorMessage === true || obj.message?.model === QODER_SYNTHETIC_MODEL) {
 				const detail = qoderApiErrorText(obj) ?? "qoder reported a model request failure";
-				if (!this.turnStarted) {
+				if (this.booting || !this.turnStarted) {
 					this.failBoot(detail);
 					return;
 				}
@@ -804,27 +861,46 @@ export class QoderStreamJsonDriver extends StdioProcess implements SessionDriver
 	}
 
 	private isTerminalResult(obj: any): boolean {
-		if (obj.subtype === "success") return typeof obj.result === "string";
-		return obj.subtype === "error_during_execution" || obj.subtype === "error_max_turns" || obj.subtype === "error_max_budget_usd";
+		if (!obj || typeof obj !== "object" || typeof obj.subtype !== "string" || obj.subtype.length === 0) return false;
+		if (obj.subtype === "success") return typeof obj.result === "string" || obj.is_error === true;
+		return QODER_ERROR_SUBTYPES.has(obj.subtype) || obj.is_error === true;
 	}
 
 	private handleResult(line: string, obj: any): void {
 		if (!this.isTerminalResult(obj)) return;
 		this.contextWindowSeen = contextWindowFromModelUsage(obj, this.modelSeen) ?? this.contextWindowSeen;
 		const event = ADAPTERS.qoder.parseEvent(line);
-		const failed = event?.kind === "error";
+		const failed = obj.is_error === true || QODER_ERROR_SUBTYPES.has(obj.subtype) || event?.kind === "error";
+		const fallbackDetail =
+			(Array.isArray(obj.errors) ? obj.errors.filter((e: unknown): e is string => typeof e === "string").join("; ") : "") ||
+			(typeof obj.error_message === "string" ? obj.error_message : "") ||
+			(typeof obj.result === "string" ? obj.result : "") ||
+			"qoder reported a failed result";
+		const errorText = failed
+			? event?.kind === "error" && event.text
+				? event.text
+				: fallbackDetail
+			: "";
+		if (this.booting && failed) {
+			this.failBoot(errorText || fallbackDetail);
+			return;
+		}
 		if (!this.active) {
-			if (!this.turnStarted && failed) this.failBoot(event?.text ?? "qoder reported a failed result before the first turn");
+			if (!this.turnStarted && failed) this.failBoot(errorText || fallbackDetail);
 			return;
 		}
 		const cancelled = this.cancelRequested;
-		if (event?.text && !(cancelled && failed)) this.emit(event);
+		if (!cancelled) {
+			if (failed) this.emit({ kind: "error", text: errorText || fallbackDetail });
+			else if (event) this.emit(event);
+		}
+		this.cancelUnstartedSteers();
 		if (cancelled) {
 			this.settle({ status: "cancelled" });
 			return;
 		}
 		if (failed) {
-			this.settle({ status: "failed", error: event?.text ?? "qoder reported a failed result" });
+			this.settle({ status: "failed", error: errorText || fallbackDetail });
 			return;
 		}
 		if (this.truncated) {
@@ -836,16 +912,37 @@ export class QoderStreamJsonDriver extends StdioProcess implements SessionDriver
 
 	private handleCommandLifecycle(obj: any): void {
 		const commandUuid = typeof obj.command_uuid === "string" ? obj.command_uuid : undefined;
-		if (!commandUuid || !this.steers.has(commandUuid)) return;
+		if (!commandUuid) return;
+		const tracked = this.steers.get(commandUuid);
+		if (!tracked) return;
 		if (obj.state === "discarded" || obj.state === "cancelled") {
 			this.steers.delete(commandUuid);
-			this.emit({ kind: "warning", text: `qoder ${obj.state} the steer ${commandUuid}` });
+			if (!this.cancelRequested) {
+				this.emit({ kind: "warning", text: `qoder ${obj.state} the steer ${commandUuid}` });
+			}
+			return;
+		}
+		if (obj.state === "started") {
+			tracked.started = true;
 			return;
 		}
 		if (obj.state === "completed") this.steers.delete(commandUuid);
 	}
 
+	private cancelUnstartedSteers(): void {
+		if (!this.alive) return;
+		for (const [uuid, meta] of [...this.steers.entries()]) {
+			if (meta.started) continue;
+			this.steers.delete(uuid);
+			void this.controlRequest(
+				{ type: "cancel_async_message", subtype: "cancel_async_message", message_uuid: uuid },
+				QODER_CANCEL_TIMEOUT_MS,
+			).catch(() => undefined);
+		}
+	}
+
 	private failBoot(detail: string): void {
+		if (this.bootFailure) return;
 		this.bootFailure = detail;
 		this.initReject?.(new Error(detail));
 	}
@@ -917,7 +1014,7 @@ export class QoderStreamJsonDriver extends StdioProcess implements SessionDriver
 		const subtype = typeof request.subtype === "string" ? request.subtype : typeof request.type === "string" ? request.type : "unknown";
 		if (requestId === undefined) {
 			const detail = `qoder sent a ${subtype} control request without a usable request_id, so it cannot be answered`;
-			if (!this.turnStarted) {
+			if (!this.turnStarted || this.booting) {
 				this.failBoot(detail);
 				return;
 			}

@@ -98,7 +98,8 @@ for (const spec of [
 				subtype: "init",
 				model: spec.initModel,
 				session_id: "s1",
-				qodercli_version: "1.2.0",
+				...(spec.id === "qoder" ? { permissionMode: "bypassPermissions" } : {}),
+				qodercli_version: "1.2.7",
 			}),
 		);
 		assert.equal(driver.currentModel, spec.initModel);

@@ -15,7 +15,7 @@ import { appendFile, mkdir, readFile, readdir, stat } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import type { ExtensionAPI, SessionShutdownEvent, SessionStartEvent } from "@earendil-works/pi-coding-agent";
-import { ADAPTERS, AGENT_IDS, dshEffortCandidates, mergeSpawnEnv, piExtensionPolicySuffix, type AgentEvent, type AgentId, type Effort, type Mode } from "../adapters.ts";
+import { ADAPTERS, AGENT_IDS, dshEffortCandidates, mergeSpawnEnv, piExtensionPolicySuffix, qoderEffortArg, type AgentEvent, type AgentId, type Effort, type Mode } from "../adapters.ts";
 import { ensureStored, extractSummary, placeholderFor } from "../artifacts.ts";
 import { keepAwakeWhileRunning } from "../keep-awake.ts";
 import {
@@ -1043,6 +1043,12 @@ export function effortSessionNote(agent: AgentId, effort: Effort): string {
 		return (
 			`Passed as --thinking "${effort}"; pi clamps an unsupported level to the model's thinkingLevelMap ` +
 			"(persistent sessions emit a warning naming the applied level when clamped)."
+		);
+	}
+	if (agent === "qoder") {
+		return (
+			`Passed as --reasoning-effort ${qoderEffortArg(effort)} on the session launch argv ("off" is normalized to "none"); ` +
+			"validated locally before spawn, and minimal is refused before any process starts."
 		);
 	}
 	if (agent === "kimi") {

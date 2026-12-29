@@ -25,6 +25,7 @@ interface MockScenario {
 	exitBeforeInit?: number;
 	initDelayMs?: number;
 	initVersion?: string | null;
+	permissionMode?: string;
 	turns?: MockTurn[];
 	interrupt?: { stillQueued?: string[]; frames?: unknown[] };
 	steerFrames?: unknown[];
@@ -64,14 +65,17 @@ function finish(index, plan) {
   record({ kind: "result-sent", index: index });
 }
 if (scenario.exitBeforeInit !== undefined) process.exit(scenario.exitBeforeInit);
+const pmIdx = process.argv.indexOf("--permission-mode");
+const pmArg = pmIdx >= 0 ? process.argv[pmIdx + 1] : "default";
+const wirePerm = pmArg === "dont_ask" ? "dontAsk" : pmArg === "accept_edits" ? "acceptEdits"
+               : pmArg === "bypass_permissions" ? "bypassPermissions" : "default";
 const initFrame = { type: "system", subtype: "init", protocol_version: "1.4.0", capabilities: [],
-  commands: [], session_id: "sess-1", model: "auto", permissionMode: "bypass_permissions" };
+  commands: [], session_id: "sess-1", model: "auto", permissionMode: scenario.permissionMode !== undefined ? scenario.permissionMode : wirePerm };
 if (scenario.initVersion === null) delete initFrame.qodercli_version;
-else initFrame.qodercli_version = scenario.initVersion || "1.1.49";
-if (scenario.initDelayMs) setTimeout(function () { send(initFrame); }, scenario.initDelayMs);
-else send(initFrame);
+else initFrame.qodercli_version = scenario.initVersion || "1.2.7";
 let buffer = "";
 let turnIndex = 0;
+let initSent = false;
 const heldForSteer = new Map();
 const heldForInterrupt = new Map();
 const heldForPermission = new Map();
@@ -115,12 +119,21 @@ process.stdin.on("data", function (chunk) {
       record({ kind: steer ? "steer" : "turn-input", text: text, priority: msg.priority,
         shouldQuery: msg.shouldQuery, uuid: msg.uuid });
       if (steer) {
-        const held = Array.from(heldForSteer.values());
-        heldForSteer.clear();
-        for (const entry of held) finish(entry.index, entry.plan);
         for (const frame of scenario.steerFrames || []) {
           send(JSON.parse(JSON.stringify(frame).split("__STEER_UUID__").join(msg.uuid || "")));
         }
+        const held = Array.from(heldForSteer.values());
+        heldForSteer.clear();
+        for (const entry of held) finish(entry.index, entry.plan);
+      } else if (!initSent) {
+        initSent = true;
+        const begin = function () {
+          send(initFrame);
+          record({ kind: "init-sent" });
+          setTimeout(function () { runTurn(); }, 20);
+        };
+        if (scenario.initDelayMs) setTimeout(begin, scenario.initDelayMs);
+        else begin();
       } else {
         runTurn();
       }
@@ -130,8 +143,11 @@ process.stdin.on("data", function (chunk) {
       const subtype = msg.request && (msg.request.subtype || msg.request.type);
       record({ kind: "control-request", subtype: subtype, requestId: msg.request_id });
       if (subtype === "initialize") {
+        send({ type: "control_response", response: { subtype: "error", request_id: msg.request_id,
+          error: "HeadlessSession does not support initialize", error_code: "unsupported_request" } });
+      } else if (subtype === "cancel_async_message") {
         send({ type: "control_response", response: { subtype: "success", request_id: msg.request_id,
-          response: { capabilities: [], commands: [] } } });
+          response: { cancelled: true } } });
       } else if (subtype === "interrupt") {
         const plan = scenario.interrupt || {};
         send({ type: "control_response", response: { subtype: "success", request_id: msg.request_id,
@@ -275,16 +291,17 @@ test("qoder stream-json: init handshake, one result per turn, answer not duplica
 	}
 });
 
-test("qoder stream-json: the initialize request is sent before the first user message", async () => {
+test("qoder stream-json: no initialize control request is sent and system/init is lazy on the first user message", async () => {
 	const harness = await spawnQoder({ mode: "yolo", scenario: { turns: [{ answer: "OK" }] } });
 	try {
 		await waitFor(() => harness.turns.length === 1, "first turn");
 		const entries = harness.logs();
-		const initIndex = entries.findIndex((entry) => entry.kind === "control-request" && entry.subtype === "initialize");
+		const initRequestIndex = entries.findIndex((entry) => entry.kind === "control-request" && entry.subtype === "initialize");
 		const firstInputIndex = entries.findIndex((entry) => entry.kind === "turn-input");
-		assert.notEqual(initIndex, -1);
+		const initSentIndex = entries.findIndex((entry) => entry.kind === "init-sent");
+		assert.equal(initRequestIndex, -1, "1.2.7 HeadlessSession rejects the initialize control request");
 		assert.notEqual(firstInputIndex, -1);
-		assert.ok(initIndex < firstInputIndex, "initialize must precede the first user message");
+		assert.ok(initSentIndex > firstInputIndex, "system/init arrives only after the first user message");
 	} finally {
 		harness.driver.kill();
 	}
@@ -369,8 +386,10 @@ test("qoder stream-json: a stop requested during startup prevents the first turn
 		void harness.driver.cancel();
 		await started;
 		await new Promise((resolve) => setTimeout(resolve, 150));
-		assert.equal(harness.logs().filter((entry) => entry.kind === "turn-input" || entry.kind === "turn-started").length, 0);
+		assert.equal(harness.logs().filter((entry) => entry.kind === "turn-started").length, 0, "lazy-init turn must not run after startup cancel");
+		assert.equal(harness.events.some((event) => /SHOULD-NOT-RUN/.test(event.text)), false);
 		assert.deepEqual(harness.turns, []);
+		assert.equal(harness.driver.alive, false);
 	} finally {
 		harness.driver.kill();
 	}
@@ -398,8 +417,8 @@ test("qoder stream-json: steering is refused when the announced release is below
 		await waitFor(() => harness.logs().some((entry) => entry.kind === "turn-started"), "turn to start");
 		const result = await harness.driver.steer("narrow scope");
 		assert.equal(result.accepted, false);
-		assert.match(result.accepted ? "" : result.reason, /below the 1\.1\.49 steering baseline/);
-		assert.match(result.accepted ? "" : result.reason, /documented SDK pairing/);
+		assert.match(result.accepted ? "" : result.reason, /below the 1\.2\.6 steering baseline/);
+		assert.match(result.accepted ? "" : result.reason, /verified channel minimum/);
 		assert.equal(harness.logs().some((entry) => entry.kind === "steer"), false);
 	} finally {
 		harness.driver.kill();
@@ -428,8 +447,8 @@ test("qoder stream-json: steering is refused when the announced version is missi
 	}
 });
 
-test("qoder stream-json: steering is accepted when the announced release meets the documented baseline", async () => {
-	for (const announced of ["1.1.49", "1.2.0"]) {
+test("qoder stream-json: steering is accepted when the announced release meets the verified baseline", async () => {
+	for (const announced of ["1.2.6", "1.2.7"]) {
 		const harness = await spawnQoder({ mode: "yolo", scenario: { initVersion: announced, turns: [{ quiet: true }] } });
 		try {
 			await waitFor(() => harness.logs().some((entry) => entry.kind === "turn-started"), "turn to start");

@@ -839,6 +839,56 @@ const kimiAdapter: Adapter = {
 	},
 };
 
+export function qoderEffortArg(effort: string): string {
+	// Qoder's canonical supportedEfforts token is "none" ("off"/"disabled" are aliases normalized by vo()).
+	return effort === "off" ? "none" : effort;
+}
+
+function qoderResultUsage(rec: any): CliUsage | undefined {
+	const usage = claudeUsage(rec);
+	if (!usage) return undefined;
+	if (!usage.in && !usage.out && !usage.cached) return undefined; // Qoder zeroes token counts unless internal expose flag set
+	return usage;
+}
+
+function qoderResultEvent(rec: any): AgentEvent {
+	const text = typeof rec.result === "string" ? rec.result : "";
+	const nonSuccessSubtype = typeof rec.subtype === "string" && rec.subtype !== "success";
+	const errors = Array.isArray(rec.errors)
+		? rec.errors.filter((item: unknown): item is string => typeof item === "string" && item.trim().length > 0)
+		: [];
+	const failed = rec.is_error === true || nonSuccessSubtype || errors.length > 0 || /^API Error/i.test(text);
+	const detail =
+		errors.length > 0
+			? errors.join("; ")
+			: text ||
+				(typeof rec.error_message === "string" && rec.error_message.trim() ? rec.error_message.trim() : "") ||
+				(typeof rec.terminal_reason === "string" && rec.terminal_reason.trim() ? rec.terminal_reason : "") ||
+				(nonSuccessSubtype ? String(rec.subtype) : "");
+	const event: AgentEvent = failed
+		? { kind: "error", text: detail || "agent reported is_error without detail" }
+		: { kind: "message", text };
+	const usage = qoderResultUsage(rec);
+	if (usage) event.usage = usage;
+	// Qoder 1.2.7 hardcodes total_cost_usd: 0 (accounting uses total_credits), so this never fires in practice
+	// but stays faithful if a future build reports real USD.
+	if (typeof rec.total_cost_usd === "number" && rec.total_cost_usd !== 0) event.costUsd = rec.total_cost_usd;
+	return event;
+}
+
+function parseQoderStreamLine(line: string): AgentEvent | null {
+	try {
+		const obj = JSON.parse(line);
+		if (obj && typeof obj === "object" && obj.type === "result") {
+			if (typeof obj.subtype === "string" || obj.is_error === true) return qoderResultEvent(obj);
+			return null;
+		}
+	} catch {
+		// fall through to shared non-result parser
+	}
+	return parseClaudeFamilyStreamLine(line);
+}
+
 export function qoderPermissionArgs(mode: Mode): string[] {
 	const permissionMode = mode === "readonly" ? "dont_ask" : mode === "write" ? "accept_edits" : "bypass_permissions";
 	const argv = ["--permission-mode", permissionMode];
@@ -860,12 +910,12 @@ export function qoderPermissionArgs(mode: Mode): string[] {
 
 function qoderEffectivePolicy(mode: Mode): string {
 	if (mode === "readonly") {
-		return "--permission-mode dont_ask (ask is denied) + --tools Read,Grep,Glob,WebSearch,WebFetch + --settings disableAllHooks; MCP servers disabled; Agent launches denied";
+		return "--permission-mode dont_ask (asks are denied, never auto-approved) + --tools Read,Grep,Glob,WebSearch,WebFetch + --settings disableAllHooks; MCP servers disabled; Agent launches denied";
 	}
 	if (mode === "write") {
-		return "--permission-mode accept_edits (in-directory edits auto-approved; every other permission request is refused, never auto-allowed); non-default modes require a trusted startup directory";
+		return "--permission-mode accept_edits (in-directory edits auto-approved; every other permission request is refused, never auto-allowed); headless -p/non-TTY cwd is auto-trusted and session init permissionMode is verified";
 	}
-	return "--permission-mode bypass_permissions (no sandbox); non-default modes require a trusted startup directory";
+	return "--permission-mode bypass_permissions (no sandbox); headless -p/non-TTY cwd is auto-trusted and session init permissionMode is verified";
 }
 
 const qoderAdapter: Adapter = {
@@ -883,15 +933,15 @@ const qoderAdapter: Adapter = {
 		steer: true,
 		followUp: true,
 		steerNote:
-			'documented stream-json priority "next" + shouldQuery false, injected at the next step boundary of the active turn, never an interrupt; ' +
-			"steering needs an announced stable qodercli >= 1.1.49 (our documented-SDK pairing baseline) and is otherwise refused with the reported version",
+			'stream-json priority "next" (step boundary of the active turn on qodercli >= 1.2.6 concurrent input pump), never "now" or an interrupt; ' +
+			"unstarted steers left at turn end are cancelled via cancel_async_message; steering needs a stable qodercli >= 1.2.6",
 	},
 	sessionPolicy: qoderEffectivePolicy,
 	enforcesReadOnly: true,
 	buildDispatch({ task, mode, model, effort }) {
 		const argv = ["-p", task, "--output-format", "stream-json", ...qoderPermissionArgs(mode)];
 		if (model) argv.push("--model", model);
-		if (effort) argv.push("--reasoning-effort", effort);
+		if (effort) argv.push("--reasoning-effort", qoderEffortArg(effort));
 		return {
 			argv,
 			promptArgIndex: 1,
@@ -904,11 +954,11 @@ const qoderAdapter: Adapter = {
 			effort: effortReceipt(
 				effort,
 				true,
-				"Passed to the target CLI as --reasoning-effort; Qoder's documented vocabulary is disabled|off|none|low|medium|high|xhigh|max (the extension's \"minimal\" is not offered).",
+				"Passed to the target CLI as --reasoning-effort (public \"off\" is normalized to Qoder's canonical token \"none\"; Qoder also accepts disabled/off aliases, minimal is not offered).",
 			),
 		};
 	},
-	parseEvent: parseClaudeFamilyStreamLine,
+	parseEvent: parseQoderStreamLine,
 };
 
 // ---------------------------------------------------------------------------

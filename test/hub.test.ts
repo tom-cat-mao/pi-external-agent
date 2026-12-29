@@ -48,8 +48,13 @@ const scenario = process.env.QODER_MOCK_SCENARIO ? JSON.parse(process.env.QODER_
 const logFile = process.env.QODER_MOCK_LOG_FILE;
 function record(entry) { if (logFile) fs.appendFileSync(logFile, JSON.stringify(entry) + "\\n"); }
 function send(value) { process.stdout.write(JSON.stringify(value) + "\\n"); }
-send({ type: "system", subtype: "init", protocol_version: "1.4.0", capabilities: [], commands: [],
-  session_id: "sess-" + Date.now(), model: "auto", permissionMode: "bypass_permissions", qodercli_version: scenario.version === undefined ? "1.1.49" : scenario.version });
+const pmIdx = process.argv.indexOf("--permission-mode");
+const pmArg = pmIdx >= 0 ? process.argv[pmIdx + 1] : "default";
+const wirePerm = pmArg === "dont_ask" ? "dontAsk" : pmArg === "accept_edits" ? "acceptEdits"
+               : pmArg === "bypass_permissions" ? "bypassPermissions" : "default";
+const initFrame = { type: "system", subtype: "init", protocol_version: "1.4.0", capabilities: [], commands: [],
+  session_id: "sess-" + Date.now(), model: "auto", permissionMode: wirePerm, qodercli_version: scenario.version === undefined ? "1.2.7" : scenario.version };
+let initSent = false;
 let buffer = "";
 let index = 0;
 const heldForSteer = new Map();
@@ -88,6 +93,10 @@ process.stdin.on("data", (chunk) => {
 				const held = Array.from(heldForSteer.values());
 				heldForSteer.clear();
 				for (const entry of held) finish(entry.turnIndex, entry.plan);
+			} else if (!initSent) {
+				initSent = true;
+				send(initFrame);
+				runTurn();
 			} else {
 				runTurn();
 			}
@@ -101,6 +110,8 @@ process.stdin.on("data", (chunk) => {
 				const held = Array.from(heldForInterrupt.values());
 				heldForInterrupt.clear();
 				for (const entry of held) finish(entry.turnIndex, entry.plan);
+			} else if (subtype === "cancel_async_message") {
+				send({ type: "control_response", response: { subtype: "success", request_id: msg.request_id, response: { cancelled: true } } });
 			} else {
 				send({ type: "control_response", response: { subtype: "error", request_id: msg.request_id, error: "unsupported" } });
 			}
@@ -157,6 +168,16 @@ function mockLog(file: string): any[] {
 	if (!existsSync(file)) return [];
 	const text = readFileSync(file, "utf8").trim();
 	return text ? text.split("\n").filter(Boolean).map((line) => JSON.parse(line)) : [];
+}
+
+async function waitForQoderSteer(taskId: string): Promise<void> {
+	const deadline = Date.now() + 8_000;
+	while (Date.now() < deadline) {
+		const status = await call("external_agent_status", { taskId });
+		if (/external_agent_steer while running/.test(String(status.content?.[0]?.text ?? ""))) return;
+		await new Promise((resolve) => setTimeout(resolve, 20));
+	}
+	throw new Error("timed out waiting for qoder init version before steering");
 }
 
 async function waitForLog(file: string, predicate: (lines: any[]) => boolean, label: string, timeoutMs = 8_000): Promise<void> {
@@ -243,6 +264,7 @@ test("hub: qoder steer reaches the running session at the next step boundary", a
 	try {
 		const started = await startQoder(dir);
 		const taskId = started.details.task.taskId;
+		await waitForQoderSteer(taskId);
 		await waitForLog(logFile, (lines) => lines.some((entry) => entry.kind === "turn-input"), "the first turn to start");
 
 		const steered = await call("external_agent_steer", { taskId, message: "change course" });
@@ -275,6 +297,7 @@ test("hub: running qoder follow-up points at the supported steer", async () => {
 	try {
 		const started = await startQoder(dir);
 		const taskId = started.details.task.taskId;
+		await waitForQoderSteer(taskId);
 		await waitForLog(logFile, (lines) => lines.some((entry) => entry.kind === "turn-input"), "the first turn");
 		const followed = await call("external_agent_follow_up", { taskId, message: "second question" });
 		assert.equal(followed.details.continued, false);
@@ -304,7 +327,7 @@ test("hub: old or unknown Qoder versions report steering unavailable without sen
 			await waitForLog(logFile, (lines) => lines.some((entry) => entry.kind === "turn-input"), "the first turn");
 			const status = await call("external_agent_status", { taskId });
 			assert.match(status.content[0].text, /steering unavailable:/);
-			assert.match(status.content[0].text, /1\.1\.49/);
+			assert.match(status.content[0].text, /1\.2\.6/);
 			const steered = await call("external_agent_steer", { taskId, message: "must not reach CLI" });
 			assert.equal(steered.details.steered, false);
 			const followed = await call("external_agent_follow_up", { taskId, message: "not yet" });

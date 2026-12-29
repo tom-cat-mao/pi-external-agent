@@ -120,7 +120,7 @@ test("qoder steer message: priority next with shouldQuery false, never now; foll
 	driver.writeLine = (obj: unknown) => sent.push(obj);
 	driver.active = true;
 	driver.proc = { stdin: {} };
-	driver.initVersion = "1.1.49";
+	driver.initVersion = "1.2.6";
 
 	const steered = await driver.steer("focus on the failing tests");
 	assert.equal(steered.accepted, true);
@@ -136,10 +136,15 @@ test("qoder steer message: priority next with shouldQuery false, never now; foll
 
 	driver.active = false;
 	await driver.followUp("plain follow-up");
-	assert.equal(sent.length, 2);
-	assert.equal(sent[1].priority, undefined);
-	assert.equal(sent[1].shouldQuery, undefined);
-	assert.equal(sent[1].message.content[0].text, "plain follow-up");
+	const userFrames = sent.filter((frame) => frame.type === "user");
+	assert.equal(userFrames.length, 2);
+	const cancels = sent.filter((frame) => frame.type === "control_request" && frame.request?.subtype === "cancel_async_message");
+	assert.equal(cancels.length, 1);
+	assert.equal(cancels[0].request.message_uuid, userFrames[0].uuid);
+	const lastUser = userFrames[1];
+	assert.equal(lastUser.priority, undefined);
+	assert.equal(lastUser.shouldQuery, undefined);
+	assert.equal(lastUser.message.content[0].text, "plain follow-up");
 });
 
 test("qoder steer delivery warnings do not leak into a later user turn", async () => {
@@ -149,7 +154,7 @@ test("qoder steer delivery warnings do not leak into a later user turn", async (
 	driver.writeLine = (obj: unknown) => sent.push(obj);
 	driver.onEvent((event: unknown) => events.push(event));
 	driver.proc = { stdin: {} };
-	driver.initVersion = "1.1.49";
+	driver.initVersion = "1.2.6";
 	driver.active = true;
 	await driver.steer("first steer");
 	await driver.steer("second steer");
