@@ -20,13 +20,15 @@ one-shot process otherwise.
 | `codex` | OpenAI (`codex`) | Primary workhorse for code writing and task execution | harness: `--sandbox read-only` | off, minimal–xhigh | yes | yes | — |
 | `pi` | pi itself (`pi`) | Workhorse with a fully configurable model (`model` → child `--model`, fuzzy-resolved against host `modelRegistry` with optional `:thinking` suffix; ambiguous/unknown fails closed) | harness: `--tools read,grep,find,ls`; no sandbox, so write ≈ yolo | off–max | yes | yes | — |
 | `kimi` | Moonshot (`kimi`) | Execution workhorse like codex and pi; tiers over its ACP session | plan-mode guard vetoes Write/Edit + driver rejects prompts (delegated subagent writes not confined) | off–max (session only) | yes, capability-gated | yes | — |
-| `codebuddy` | Tencent (`codebuddy`) | Fast repository explorer; a full execution agent too | best effort: default mode + `--settings` deny rules + PreToolUse Bash hook (silent denies) | minimal–max | yes | yes | — |
+| `codebuddy` | Tencent (`codebuddy`) | Fast repository explorer; a full execution agent too | best effort: `dontAsk` + `--settings` rules + PreToolUse Bash hook (soft tool denies; not an OS sandbox) | off–max (ACP `thought_level` advertised; one-shot `off` refused) | yes (`session/steer`) | yes | — |
 | `claude` | Anthropic (`claude`) | Full coding agent; shares pi's gateway, so no model diversity | CLI mode `dontAsk` denies what is not pre-approved; write/yolo host prompts auto-allowed | low–max | yes | yes | statically aligned with 2.1.358 / SDK 0.3.358; fixture-tested only, not live-tested |
 | `qoder` | Alibaba Qoder (`qodercli`) | Third independent executor or reviewer | harness: `dont_ask` + built-in tool allowlist; MCP and Agent launches denied | off, low–max (no `minimal`) | yes, version-gated | yes | — |
 | `dsh` | DeepSeek harness (`dsh`) | Workhorse on a DeepSeek-native harness (`model` fuzzy-resolved against ACP advertised options; ambiguous/unknown fails closed) | harness: `DSH_PERMISSION_MODE` through dsh's own sandbox; readonly/write escalations driver-denied | off–max (ACP advertised) | no | yes | — |
 
-Read-only is always enforced mechanically — by the target harness or by the session
-driver answering protocol permission requests — never by a prompt request.
+Read-only is enforced mechanically for every agent except codebuddy (harness
+sandbox, tool allowlist, CLI `dontAsk` or plan guard plus driver fail-closed
+replies), never by a prompt request alone. `codebuddy` readonly is best-effort:
+CLI `dontAsk` + settings deny rules + a heuristic Bash hook, not an OS sandbox.
 `write`/`yolo` are permission-rule tiers, not an OS boundary, wherever the agent has
 no sandbox. Concurrent write/yolo tasks in one directory are refused; qoder's
 non-default modes also need a trusted startup directory.
@@ -81,6 +83,14 @@ Both need the agent's persistent session; all seven agents have one.
   advertises top-level `_meta.steering.supported === true`. Otherwise steer is
   refused with a reason and follow-up still works; concurrent `session/prompt`
   is never used for steering.
+- `codebuddy` steering calls `session/steer` with `contentBlocks` (never a
+  concurrent `session/prompt`). `steered:true` means buffered into the active
+  turn for its next model step boundary, not confirmed applied; `steered:false`
+  (`idle`/`stale`) means the turn already ended or is not steerable — use
+  `external_agent_follow_up` then. Session effort maps `off` to `thought_level`
+  `disabled` and refuses unadvertised levels for the chosen model before any
+  prompt. CodeBuddy ACP `yolo` is `fullAccess` and `readonly` is `dontAsk`
+  (one-shot yolo stays `bypassPermissions`).
 - `dsh` is follow-up only: a concurrent prompt is rejected and no steer method is
   advertised. A steer call is refused, never queued or claimed as delivered.
 - `claude` steer sends `priority: next`, `shouldQuery: false` user frames (folds at next step boundary of active turn or stays queued as context if it misses; never starts a turn and is not confirmed applied). `cancelled`/`discarded` `command_lifecycle` notices and non-empty `still_queued` interrupt receipts surface as warnings. Interrupt requests `cancel_queued: true`; `elicitation` is auto-declined.
