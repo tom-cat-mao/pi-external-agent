@@ -42,7 +42,7 @@ Releases push a `vX.Y.Z` tag to publish the prebuilt `pi-package` branch, `pi-vX
 
 ## Capabilities (opt-in)
 
-All off by default; enable per call — `template` (output contract), `verify` (acceptance command after settle), `isolate` (fresh git worktree), `board` (JSONL evidence rows, compare only), `fromTaskId` (relay a settled answer into another session, follow_up only), `offset` (paged answer recall, status only), `/external_agent_stats` (CLI-reported usage counters). Long answers are archived at settle and shown as a handle + summary instead of replaying. Details: [docs/capabilities.md](docs/capabilities.md).
+All off by default; enable per call — `template` (output contract), `verify` (acceptance command after settle), `isolate` (fresh git worktree), `board` (JSONL evidence rows, compare only), `fromTaskId` (relay a settled answer into another session, follow_up only), `offset` (paged answer recall, status only), `noExtensions:false` / `extensions` (`-e`, pi write/yolo only, pi extensions on child), `/external_agent_stats` (CLI-reported usage counters). Long answers are archived at settle and shown as a handle + summary instead of replaying. Details: [docs/capabilities.md](docs/capabilities.md).
 
 ## Agents
 
