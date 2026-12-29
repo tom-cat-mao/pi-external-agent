@@ -722,17 +722,21 @@ const KIMI_ONESHOT_EFFORT_REFUSAL =
 function kimiSessionPolicy(mode: Mode): string {
 	if (mode === "readonly") {
 		return (
-			"kimi plan mode: the guard vetoes Write/Edit before approval (every other mode quietly approves in-workspace writes " +
-			"and edits), and the driver rejects every session/request_permission as a fail-closed backstop"
+			"kimi plan mode (2.11.1): plan guard vetoes direct Write/Edit (plan file excepted), TaskStop and CronCreate/CronDelete before approval, " +
+			"and the driver rejects every session/request_permission; read-only Bash and allow-listed read tools run unasked. " +
+			"Delegated subagents do not inherit plan state and can write inside a git workspace without an ask"
 		);
 	}
 	if (mode === "write") {
 		return (
-			"kimi auto mode: the dangerous-command ask does not fire (the guard short-circuits in auto, and auto-mode-approve then approves " +
-			"every tool call), so dangerous Bash runs unasked; the driver allows any ask a user-configured rule still raises, and AskUserQuestion is denied"
+			"kimi auto mode (Never Ask): auto-mode-approve approves tool calls so dangerous Bash runs unasked and user ask rules do not prompt; " +
+			"AskUserQuestion is denied by policy; deny rules and managed deny/ask rules still bind (managed asks are allowed by driver)"
 		);
 	}
-	return "kimi yolo mode: dangerous-command asks survive and the driver allows them (write/auto raises none); " + "AskUserQuestion is approved";
+	return (
+		"kimi yolo mode (upstream Ask When Needed): dangerous-command, sensitive-file, .git and user/managed ask asks survive and the driver " +
+		"allows once; AskUserQuestion is answered with its first option"
+	);
 }
 
 const kimiAdapter: Adapter = {
@@ -741,17 +745,17 @@ const kimiAdapter: Adapter = {
 	provider: "Moonshot",
 	useFor:
 		"Execution workhorse like codex and pi: code writing and task execution. " +
-		"All three tiers are real over its ACP session; write and yolo differ in how kimi's own asks are handled (auto raises none).",
+		"All three tiers run over its ACP session; write (auto) skips asks and yolo keeps dangerous asks that the driver approves.",
 	defaultMode: "yolo",
 	maxMode: "yolo",
 	// The one-shot spelling's floor does not apply to the session path, which
 	// serves every tier (see KIMI_ONESHOT_TIER_REFUSAL for the print-mode floor).
 	supportedEfforts: EFFORT_LEVELS,
 	session: {
-		steer: false,
+		steer: true,
 		followUp: true,
 		steerNote:
-			"none: a concurrent session/prompt during an active turn is rejected (-32600) and kimi advertises no steer method, so guidance waits for the turn to end",
+			"_session/steering when initialize top-level _meta.steering.supported is true (otherwise steer refuses and follow-up works); concurrent session/prompt is never used for steer",
 	},
 	sessionPolicy: kimiSessionPolicy,
 	// Not a sandbox: the plan-mode guard plus the driver's rejections are the

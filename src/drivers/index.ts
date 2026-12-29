@@ -42,13 +42,14 @@
  *               session/set_config_option. DSH_PERMISSION_MODE carries the tier,
  *               and the last `--patch` overlay replaces the permission row so a
  *               profile default cannot outrank it.
- *   kimi     -> `kimi acp` (a SUBCOMMAND, not `--acp`; verified against
- *               MoonshotAI/kimi-code @2.0.2): ACP v1, sessions persist, four
- *               modes (default/plan/auto/yolo) under a non-idempotent
- *               session/set_mode, fail-closed request_permission, a `thinking`
- *               config option whose vocabulary session/new advertises, a raw
- *               model id on the `model` config option, and no steer at all (a
- *               concurrent session/prompt is rejected with -32600).
+ *   kimi     -> `kimi acp` (a SUBCOMMAND, not `--acp`; source-verified against
+ *               MoonshotAI/kimi-code @2.11.1): ACP v1, sessions persist, four
+ *               modes (default/plan/auto/yolo) under session/set_mode (plan
+ *               conflict names plan in data.details), fail-closed
+ *               request_permission, a `thinking` config option validated against
+ *               session/new's advertisement, a raw model id on `model`, steering
+ *               over `_session/steering` when top-level `_meta.steering.supported`
+ *               is true, and notices via `session.notices` capability.
  *
  * Steering is never an immediate interrupt. Every dialect delivers at a step
  * boundary (between tool calls), so a steer cannot cancel a bash command that is
@@ -58,7 +59,7 @@
 import { ADAPTERS, buildReadonlySettings, dshEffortCandidates, dshPermissionMode, type AgentId, type Effort, type Mode } from "../adapters.ts";
 import { dshOverlayPath, prepareDshLaunch, type DshProfile } from "../dsh-launch.ts";
 import { formatCandidateList, resolveModel, type ModelChoice } from "../model-resolve.ts";
-import type { SessionDriver } from "./base.ts";
+import type { SessionDriver, SteerResult } from "./base.ts";
 import { PiRpcDriver } from "./pi-rpc.ts";
 import { CodexAppServerDriver } from "./codex-app-server.ts";
 import { ACP_METHODS, AcpDriver, type AcpConfigOption } from "./acp.ts";
@@ -75,12 +76,10 @@ const DSH_ACP_PROFILE: DshProfile = "acp";
 // ---------------------------------------------------------------------------
 
 /**
- * kimi's tier names (packages/acp-server/src/modes.ts, kimi-code 2.0.2). Every
- * session boots in `default`, and only the three tiers below are ever requested,
- * so `default` is never set explicitly. plan is what confines a readonly run:
- * its guard vetoes Write/Edit, which is the only thing standing between a
- * readonly label and `git-cwd-write-approve` silently approving an in-workspace
- * edit in every other mode.
+ * kimi's ACP tier names (packages/acp-server/src/modes.ts, kimi-code 2.11.1).
+ * Only the three tiers below are requested, so `default` is never set explicitly.
+ * plan is what confines direct readonly edits: its guard vetoes Write/Edit before
+ * approval, where `git-cwd-write-approve` approves in-workspace edits unasked.
  */
 const KIMI_MODE_IDS: Record<Mode, string> = { readonly: "plan", write: "auto", yolo: "yolo" };
 
@@ -221,12 +220,36 @@ function kimiEffortRefusal(token: string, offered: string[]): string {
 
 /**
  * The `thinking` value for a requested level. Deliberately the level's own name:
- * kimi's scale is unverified against a live session, so re-spelling it here
- * would silently ask for a different level than the caller named — the driver
- * sends what was asked and refuses when the session does not advertise it.
+ * kimi 2.11.1 advertises per-model thinking values (`off` plus model efforts, or
+ * `off`/`on`), so re-spelling the level would diverge from the advertisement — the
+ * driver sends what was asked and refuses when the session does not advertise it.
  */
 export function kimiThinkingToken(effort: Effort): string {
 	return effort;
+}
+
+const KIMI_STEER_UNSUPPORTED_REASON =
+	"kimi session did not advertise steering (initialize _meta.steering.supported !== true); " +
+	"use external_agent_follow_up after the current turn settles.";
+
+function kimiSteerParseResponse(res: unknown): SteerResult {
+	const record = (res ?? {}) as { outcome?: unknown; reason?: unknown };
+	if (record.outcome === "injected") {
+		return {
+			accepted: true,
+			note: "accepted by kimi _session/steering; guidance enters the steer loop at the next step boundary (not confirmed model-applied yet)",
+		};
+	}
+	if (record.outcome === "promptRequired" && record.reason === "noRunningTurn") {
+		return {
+			accepted: false,
+			reason: "active turn already ended before kimi could accept the steer (noRunningTurn); no prompt was auto-submitted",
+		};
+	}
+	return {
+		accepted: false,
+		reason: `unexpected kimi _session/steering response (${JSON.stringify(res)?.slice(0, 120) ?? String(res)}); no guidance confirmed delivered`,
+	};
 }
 
 /**
@@ -236,7 +259,7 @@ export function kimiThinkingToken(effort: Effort): string {
  * wrong "run kimi login" on an unrelated error would send the caller in circles.
  */
 function kimiLoginHint(err: Error): string | undefined {
-	if (!/\blog ?in\b|\bsign ?in\b|logged out|unauthori?zed|credential|api[- ]?key/i.test(err.message)) return undefined;
+	if (!/\blog ?in\b|\bsign ?in\b|logged out|unauthori?zed|authenticat|credential|api[- ]?key/i.test(err.message)) return undefined;
 	return `${err.message} — kimi is not signed in. Run \`kimi login\` and retry.`;
 }
 
@@ -350,7 +373,7 @@ export const SESSION_DRIVERS: Partial<Record<AgentId, () => SessionDriver>> = {
 	kimi: () =>
 		new AcpDriver({
 			id: "kimi",
-			// `kimi acp` is a SUBCOMMAND (verified against kimi-code 2.0.2); the
+			// `kimi acp` is a SUBCOMMAND (source-verified against kimi-code 2.11.1); the
 			// `--acp` flag every other dialect but dsh uses does not exist here.
 			acpArgv: ["acp"],
 			// No startup flags at all: the model and the effort level travel per
@@ -378,12 +401,20 @@ export const SESSION_DRIVERS: Partial<Record<AgentId, () => SessionDriver>> = {
 			// effort or model rejection fails the start.
 			benignModeRejection: kimiBenignModeRejection,
 			sessionNewHint: kimiLoginHint,
-			// A concurrent session/prompt during an active turn is rejected with
-			// -32600 and no steer method is advertised, so kimi has no steer.
+			// Concurrent session/prompt during an active turn is rejected (-32600);
+			// steering goes through _session/steering only when advertised.
 			steerViaConcurrentPrompt: false,
+			sessionNotices: true,
+			steerExtension: {
+				method: "_session/steering",
+				isSupported: (init) =>
+					(init as { _meta?: { steering?: { supported?: unknown } } } | undefined)?._meta?.steering?.supported === true,
+				unsupportedReason: KIMI_STEER_UNSUPPORTED_REASON,
+				parseResponse: kimiSteerParseResponse,
+			},
 			configureSession: async ({ sessionId, mode, effort, model, configOptions, setMode, call }) => {
-				// The tier first: every session boots in `default`, and the mode
-				// has to be set before the first prompt.
+				// The tier first: a session can boot in a configured/managed mode,
+				// so set the requested mode before model, effort and prompt.
 				await setMode(kimiModeId(mode));
 				// The model next, because the thinking vocabulary is advertised
 				// per session for its model: an updated list from this response is

@@ -524,7 +524,9 @@ export function dispatchSummary(receipt: DispatchReceipt, taskId?: string): stri
 	const canSteer = ADAPTERS[receipt.agent]?.session?.steer === true;
 	const steeringSupport = receipt.agent === "qoder"
 		? "follow-up; steering subject to CLI compatibility"
-		: canSteer ? "steer + follow-up" : "follow-up only";
+		: receipt.agent === "kimi"
+			? "follow-up; steering when session advertises _meta.steering.supported"
+			: canSteer ? "steer + follow-up" : "follow-up only";
 	const lines = [
 		`provider: ${escapeTerminalControls(receipt.provider)}`,
 		`transport: ${persistent ? `persistent session (${steeringSupport})` : "one-shot process"}`,

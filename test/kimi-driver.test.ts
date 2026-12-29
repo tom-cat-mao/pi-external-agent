@@ -1,7 +1,7 @@
 /**
  * kimi (Moonshot) ACP session driver, over a fake `kimi` executable.
  *
- * What the driver owes kimi-code 2.0.2, and what this suite pins down:
+ * What the driver owes kimi-code 2.11.1, and what this suite pins down:
  *   - the entry is the `acp` SUBCOMMAND — never `--acp` — with no startup flags
  *     at all and the task travelling on the protocol;
  *   - every spawn carries KIMI_CODE_NO_AUTO_UPDATE=1 (a self-update inside a
@@ -28,8 +28,9 @@
  *     driver-level ordering, and the figure in the task's own status line;
  *   - a replayed history burst (session/load + resume) is not read as this
  *     turn's answer;
- *   - kimi has no steer: a steer attempt is refused and no concurrent
- *     session/prompt is sent;
+ *   - kimi steers via `_session/steering` when initialize advertises
+ *     `_meta.steering.supported === true`, and refuses without RPC otherwise;
+ *     concurrent `session/prompt` is never used for steering.
  *   - readonly answers a permission request with the reject option, write/yolo
  *     allow it;
  *   - a dialect that declares no configureSession sends nothing between
@@ -169,8 +170,19 @@ function handle(msg) {
     return;
   }
   if (msg.method === "initialize") {
-    record({ kind: "initialize" });
-    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { close: {}, list: {}, resume: {} } } } });
+    record({ kind: "initialize", clientCapabilities: msg.params.clientCapabilities });
+    const result = { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { close: {}, list: {}, resume: {} } }, ...(process.env.KIMI_MOCK_STEER_SUPPORTED !== "0" ? { _meta: { steering: { supported: true } } } : {}) };
+    send({ jsonrpc: "2.0", id: msg.id, result });
+    return;
+  }
+  if (msg.method === "_session/steering") {
+    record({ kind: "steer_ext", sessionId: msg.params.sessionId, text: msg.params.prompt[0].text });
+    const outcome = process.env.KIMI_MOCK_STEER_OUTCOME || "injected";
+    if (outcome === "promptRequired" || activePrompt === null) {
+      send({ jsonrpc: "2.0", id: msg.id, result: { outcome: "promptRequired", reason: "noRunningTurn" } });
+      return;
+    }
+    send({ jsonrpc: "2.0", id: msg.id, result: { outcome: "injected" } });
     return;
   }
   if (msg.method === "session/new") {
@@ -780,23 +792,106 @@ test("kimi ACP session: a replayed history burst is not read as this turn's answ
 	}
 });
 
-test("kimi ACP session: a steer attempt is refused and no concurrent prompt is sent", async () => {
-	// kimi rejects a concurrent session/prompt with -32600, so the codebuddy
-	// fallback would report guidance that never landed.
+test("kimi ACP session: advertised steer uses _session/steering and never a concurrent prompt", async () => {
 	const harness = makeHarness("kimi", { KIMI_MOCK_HOLD: "1", KIMI_MOCK_CONCURRENT_REJECT: "1" });
 	try {
 		await harness.start({ mode: "yolo", task: "hold the turn" });
 		await waitFor("the first session/prompt", () => ofKind(harness.records(), "prompt")[0]);
 
 		const result = await harness.driver.steer("change of plan");
-		assert.equal(result.accepted, false);
-		assert.match(result.reason, /no mid-run steering/);
+		assert.equal(result.accepted, true);
+		assert.match(result.note ?? "", /injected|steer/i);
+		assert.equal(harness.driver.steerUnavailableReason, undefined);
+		assert.deepEqual(harness.driver.argv, ["acp"]);
 
-		await new Promise((resolve) => setTimeout(resolve, 100));
-		assert.equal(ofKind(harness.records(), "prompt").length, 1, "a concurrent prompt was sent anyway");
+		const steers = ofKind(harness.records(), "steer_ext");
+		assert.equal(steers.length, 1);
+		assert.equal(steers[0].text, "change of plan");
+		assert.equal(ofKind(harness.records(), "prompt").length, 1, "a concurrent prompt was sent");
 		assert.deepEqual(ofKind(harness.records(), "concurrent_prompt"), []);
 	} finally {
 		harness.stop();
+	}
+});
+
+test("kimi ACP session: unadvertised steering is refused without RPC and steerUnavailableReason names it", async () => {
+	const harness = makeHarness("kimi", {
+		KIMI_MOCK_HOLD: "1",
+		KIMI_MOCK_STEER_SUPPORTED: "0",
+		KIMI_MOCK_CONCURRENT_REJECT: "1",
+	});
+	try {
+		await harness.start({ mode: "yolo", task: "hold the turn" });
+		await waitFor("the first session/prompt", () => ofKind(harness.records(), "prompt")[0]);
+
+		assert.ok(harness.driver.steerUnavailableReason);
+		const result = await harness.driver.steer("too late");
+		assert.equal(result.accepted, false);
+		assert.equal(result.reason, harness.driver.steerUnavailableReason);
+
+		await new Promise((resolve) => setTimeout(resolve, 60));
+		assert.equal(ofKind(harness.records(), "steer_ext").length, 0);
+		assert.equal(ofKind(harness.records(), "prompt").length, 1);
+		assert.deepEqual(ofKind(harness.records(), "concurrent_prompt"), []);
+	} finally {
+		harness.stop();
+	}
+});
+
+test("kimi ACP session: login hint matches bare Authentication required (-32000 wording)", async () => {
+	const harness = makeHarness("kimi", { KIMI_MOCK_SESSION_NEW_ERROR: "Authentication required" });
+	try {
+		await assert.rejects(harness.start(), /Run `kimi login` and retry/);
+	} finally {
+		harness.stop();
+	}
+});
+
+test("hub external_agent_steer on kimi: advertised accepted, promptRequired follow-up hint, unadvertised refused", async () => {
+	const dir = makeFixtureDir({ kimi: KIMI_MOCK });
+	const restorePath = usePath(dir);
+	const env = envGuard();
+	const logPath = path.join(dir, "hub-steer.jsonl");
+	env.set("KIMI_MOCK_LOG", logPath);
+	env.set("KIMI_MOCK_HOLD", "1");
+	const cwd1 = mkdtempSync(path.join(dir, "w1-"));
+	const cwd2 = mkdtempSync(path.join(dir, "w2-"));
+	const cwd3 = mkdtempSync(path.join(dir, "w3-"));
+	try {
+		const started = await call("external_agent_start", { agent: "kimi", task: "hold one", mode: "yolo", cwd: cwd1, notify: "off" });
+		assert.ok(started.details.task, JSON.stringify(started));
+		const taskId1 = started.details.task.taskId;
+		await waitFor("first prompt started", () => mockRecords(logPath).filter((r) => r.kind === "prompt").length >= 1 || undefined);
+		const ok = await call("external_agent_steer", { taskId: taskId1, message: "use typescript" });
+		assert.equal(ok.details.steered, true, JSON.stringify(ok));
+
+		// promptRequired arrives from child 2 spawned with that env; child 1 keeps injected env.
+		env.set("KIMI_MOCK_STEER_OUTCOME", "promptRequired");
+		const started2 = await call("external_agent_start", { agent: "kimi", task: "hold two", mode: "yolo", cwd: cwd2, notify: "off" });
+		assert.ok(started2.details.task, JSON.stringify(started2));
+		const taskId2 = started2.details.task.taskId;
+		await waitFor("second prompt started", () => (mockRecords(logPath).filter((r) => r.kind === "prompt").length >= 2 ? true : undefined));
+		const late = await call("external_agent_steer", { taskId: taskId2, message: "late note" });
+		assert.equal(late.details.steered, false);
+		const textLate = late.content.map((b: any) => b.text ?? "").join("\n");
+		assert.match(textLate, /turn/);
+		assert.match(textLate, /external_agent_follow_up/, textLate);
+		assert.match(late.details.reason ?? "", /noRunningTurn/, JSON.stringify(late.details));
+
+		env.set("KIMI_MOCK_STEER_SUPPORTED", "0");
+		const started3 = await call("external_agent_start", { agent: "kimi", task: "hold three", mode: "yolo", cwd: cwd3, notify: "off" });
+		assert.ok(started3.details.task, JSON.stringify(started3));
+		const taskId3 = started3.details.task.taskId;
+		await waitFor("third prompt started", () => (mockRecords(logPath).filter((r) => r.kind === "prompt").length >= 3 ? true : undefined));
+		const blocked = await call("external_agent_steer", { taskId: taskId3, message: "cannot land" });
+		assert.equal(blocked.details.steered, false);
+		const steers = mockRecords(logPath).filter((r) => r.kind === "steer_ext");
+		assert.match(blocked.details.reason ?? "", /did not advertise steering/, JSON.stringify(blocked.details));
+		assert.equal(steers.length, 2, "unadvertised steer must send no steering RPC: " + JSON.stringify(steers));
+	} finally {
+		await call("external_agent_stop", { all: true }).catch(() => undefined);
+		env.restore();
+		restorePath();
 	}
 });
 
