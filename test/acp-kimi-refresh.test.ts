@@ -171,6 +171,7 @@ interface MockSession {
 	turnDone: Promise<TurnOutcome>;
 	logFile: string;
 	readLog(): Array<{ method: string; params: any }>;
+	waitForLog(predicate: (log: Array<{ method: string; params: any }>) => boolean, label: string): Promise<void>;
 	cleanup(): void;
 }
 
@@ -226,6 +227,20 @@ async function startMockSession(dialect: AcpDialect, env: Record<string, string>
 				.filter(Boolean)
 				.map((line) => JSON.parse(line))
 				.filter((entry) => entry.kind === "request");
+		},
+		async waitForLog(predicate, label) {
+			const deadline = Date.now() + 3_000;
+			for (;;) {
+				let log: Array<{ method: string; params: any }> = [];
+				try {
+					log = (this as MockSession).readLog();
+				} catch {
+					log = [];
+				}
+				if (predicate(log)) return;
+				if (Date.now() > deadline) throw new Error(`timed out waiting for ${label}`);
+				await new Promise((resolve) => setTimeout(resolve, 15));
+			}
 		},
 		cleanup() {
 			driver.kill();
@@ -301,6 +316,11 @@ test("steerExtension not advertised: steerUnavailableReason set, steer refuses w
 		assert.equal(result.accepted, false);
 		assert.equal((result as { reason: string }).reason, KIMI_STEER_UNSUPPORTED);
 
+		await session.waitForLog(
+			(log) => log.some((entry) => entry.method === "session/prompt"),
+			"initial session/prompt logged by mock child",
+		);
+		await new Promise((resolve) => setTimeout(resolve, 60));
 		const log = session.readLog();
 		assert.equal(log.filter((entry) => entry.method === "_session/steering").length, 0);
 		assert.equal(log.filter((entry) => entry.method === "session/prompt").length, 1);
