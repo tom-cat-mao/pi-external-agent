@@ -106,7 +106,6 @@ const ONESHOT_FORWARD: Array<{ id: AgentId; level: Effort; payload: string }> = 
 	{ id: "pi", level: "low", payload: "low" },
 	{ id: "codebuddy", level: "xhigh", payload: "xhigh" },
 	{ id: "claude", level: "max", payload: "max" },
-	{ id: "reasonix", level: "medium", payload: "high" },
 ];
 
 test("one-shot: explicitly supplied effort is forwarded with the adapter's mapping", () => {
@@ -124,8 +123,6 @@ test("one-shot: off is an explicit override, not the same as omitting effort", (
 	assert.equal(effortPayload(codex.argv), `model_reasoning_effort="none"`);
 	const pi = ADAPTERS.pi.buildDispatch({ task: "t", cwd: "/tmp", mode: "yolo", effort: "off" });
 	assert.equal(effortPayload(pi.argv), "off");
-	const reasonix = ADAPTERS.reasonix.buildDispatch({ task: "t", cwd: "/tmp", mode: "yolo", effort: "off" });
-	assert.equal(effortPayload(reasonix.argv), "disabled");
 });
 
 test("one-shot kimi: effort is never forwarded — the print spelling refuses it instead", () => {
@@ -147,12 +144,6 @@ test("persistent codebuddy ACP: omitted effort adds no --effort; explicit level 
 	const driver = SESSION_DRIVERS.codebuddy!();
 	assert.equal(effortPayload(driver.buildArgv({ task: "t", cwd: "/tmp", mode: "yolo" })), undefined);
 	assert.equal(effortPayload(driver.buildArgv({ task: "t", cwd: "/tmp", mode: "yolo", effort: "high" })), "high");
-});
-
-test("persistent reasonix ACP: effort is never forwarded, requested or not", () => {
-	const driver = SESSION_DRIVERS.reasonix!();
-	assert.equal(effortPayload(driver.buildArgv({ task: "t", cwd: "/tmp", mode: "yolo" })), undefined);
-	assert.equal(effortPayload(driver.buildArgv({ task: "t", cwd: "/tmp", mode: "yolo", effort: "high" })), undefined);
 });
 
 const CODEX_MOCK = `#!/usr/bin/env node

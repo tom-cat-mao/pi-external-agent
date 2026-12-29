@@ -345,7 +345,7 @@ abstract class JsonRpcConnection extends StdioProcess {
 			// A message carrying both method and id is a request we must answer;
 			// without an id it is a fire-and-forget notification. Only NUMERIC
 			// ids are routed as requests: JSON-RPC 2.0 also allows string ids,
-			// and the ACP dialects (reasonix, codebuddy, dsh, kimi) number their
+			// and the ACP dialects (codebuddy, dsh, kimi) number their
 			// requests with integers, which is the type respond() replies in. A
 			// string-id request would fall through to the notification callback
 			// and never be answered — the ACP contract, not a case to guess at.

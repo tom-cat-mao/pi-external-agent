@@ -50,7 +50,6 @@ All off by default; enable per call — `template` (output contract), `verify` (
 |---|---|---|---|
 | `codex` | OpenAI | yolo | ✅ via `app-server` |
 | `pi` | pi itself (child process) | yolo | ✅ via `--mode rpc` |
-| `reasonix` | DeepSeek-native | yolo (deny rules + OS sandbox still apply) | ✅ via ACP vendor extension |
 | `codebuddy` | Tencent | yolo | ✅ via ACP step-boundary injection |
 | `qoder` | Alibaba | yolo | follow-up ✅; steer ✅ when the announced CLI meets the 1.1.49 baseline |
 | `kimi` | Moonshot | yolo (readonly–yolo over its ACP session; the print spelling is yolo-only) | follow-up ✅; steer ❌ |

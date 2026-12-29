@@ -50,7 +50,6 @@ pi install git:github.com/tom-cat-mao/pi-external-agent@v0.12.0
 |---|---|---|---|
 | `codex` | OpenAI | yolo | ✅ `app-server` |
 | `pi` | pi 子进程 | yolo | ✅ `--mode rpc` |
-| `reasonix` | DeepSeek 原生 | yolo（deny 规则和 OS 沙箱仍生效） | ✅ ACP vendor 扩展 |
 | `codebuddy` | 腾讯 | yolo | ✅ ACP step 边界注入 |
 | `qoder` | 阿里 | yolo | follow-up ✅；steer ✅，需 CLI 声明的版本满足 1.1.49 基线 |
 | `kimi` | Moonshot | yolo（ACP 会话内三档为 readonly–yolo；print 拼写仅 yolo） | follow-up ✅；steer ❌ |

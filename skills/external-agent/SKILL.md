@@ -11,7 +11,7 @@ with `external_agent_status`. Humans can watch live fleet status, models and bri
 
 ## Agent matrix
 
-All eight agents accept `mode: readonly | write | yolo`, default to `yolo`, and sit
+All seven agents accept `mode: readonly | write | yolo`, default to `yolo`, and sit
 behind one dispatch path: a persistent session driver where the agent has one, a
 one-shot process otherwise.
 
@@ -22,7 +22,6 @@ one-shot process otherwise.
 | `kimi` | Moonshot (`kimi`) | Execution workhorse like codex and pi; tiers are real over its ACP session | plan-mode guard vetoes Write/Edit + driver rejects permission prompts | off–max (session only) | no | yes | — |
 | `codebuddy` | Tencent (`codebuddy`) | Fast repository explorer; a full execution agent too | best effort: default mode + `--settings` deny rules + PreToolUse Bash hook (silent denies) | minimal–max | yes | yes | — |
 | `claude` | Anthropic (`claude`) | Full coding agent; shares pi's gateway, so no model diversity | CLI mode `dontAsk` denies anything not pre-approved | low–max | yes | yes | unverified against a real endpoint; fixture-tested only |
-| `reasonix` | DeepSeek-native (`reasonix`) | Workhorse on a prefix-cache-tuned harness; omit `model` unless another provider is genuinely needed | driver rejects permission prompts (nothing pins the tier) | off–max | yes | yes | readonly confines ≤1.38.7, fail-open from ≥1.38.8 |
 | `qoder` | Alibaba Qoder (`qodercli`) | Third independent executor or reviewer | harness: `dont_ask` + built-in tool allowlist; MCP and Agent launches denied | off, low–max (no `minimal`) | yes, version-gated | yes | — |
 | `dsh` | DeepSeek harness (`dsh`) | Workhorse on a DeepSeek-native harness (`model` fuzzy-resolved against ACP advertised options; ambiguous/unknown fails closed) | harness: `DSH_PERMISSION_MODE` through dsh's own sandbox; readonly/write escalations driver-denied | off–max (ACP advertised) | no | yes | — |
 
@@ -42,8 +41,7 @@ non-default modes also need a trusted startup directory.
 - `kimi` and dsh's ACP path forward effort per session, validated against the
   advertised vocabulary; dsh's headless one-shot spelling is not production.
   `codex` has no dedicated flag (a `-c` config override, with `off` spelled
-  `none`); `reasonix` maps onto its relay's `disabled|low|high|max`; `qoder`
-  uses `--reasoning-effort`.
+  `none`); `qoder` uses `--reasoning-effort`.
 
 ## pi extensions
 
@@ -74,10 +72,9 @@ Builtins:
 
 ## Steer and follow-up
 
-Both need the agent's persistent session; all eight agents have one.
+Both need the agent's persistent session; all seven agents have one.
 
-- `external_agent_steer` works on codex, pi, codebuddy, claude, reasonix and
-  qoder. It is not an interrupt: the message lands at the next step boundary. If
+- `external_agent_steer` works on codex, pi, codebuddy, claude and qoder. It is not an interrupt: the message lands at the next step boundary. If
   the turn already ended, use `external_agent_follow_up`.
 - `kimi` and `dsh` are follow-up only: a concurrent prompt is rejected and no
   steer method is advertised. A steer call is refused, never queued or claimed as

@@ -479,7 +479,7 @@ export function enforcementDisplay(receipt: DispatchReceipt): string {
 		case "cli-mode":
 			return "cli-mode (dontAsk denies everything not pre-approved)";
 		case "driver-rejected-prompts":
-			return "driver-rejected prompts (confines only ≤1.38.7; fail-open from 1.38.8)";
+			return "driver-rejected prompts (no tier pinned by target harness)";
 		case "plan-mode-guard":
 			return "plan-mode guard (Write/Edit vetoed) + driver-rejected prompts (fail-closed backstop)";
 		case "not-enforced":
@@ -494,8 +494,7 @@ export function enforcementDisplay(receipt: DispatchReceipt): string {
  * declaration rather than a generic capability flag: drivers that hand the
  * tier to the target harness (sandbox, tool allowlist, settings rules) report
  * harness-enforced, claude reports the dontAsk CLI mode that preempts its
- * driver's permission callback, and reasonix reports the driver rejecting ACP
- * permission prompts. None of these is a claim the caller has to take on
+ * driver's permission callback. None of these is a claim the caller has to take on
  * faith: docs/adapters.md states what each one rests on.
  */
 export function sessionReadOnlyEnforcement(agent: AgentId, mode: Mode): AdapterDispatch["readOnlyEnforcement"] {

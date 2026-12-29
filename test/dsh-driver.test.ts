@@ -21,7 +21,7 @@
  *     requests independently, happens to use an id the client is still waiting
  *     on (a request is never a response);
  *   - dsh refuses steer without sending a second prompt; a harness that DOES
- *     advertise a vendor steer method keeps using it (reasonix regression).
+ *     advertise a vendor steer method keeps using it.
  *
  * No live dsh run happens here: the protocol client talks to the fixture, and
  * provisioning is exercised against a temporary HOME. The composition anchor's
@@ -44,7 +44,7 @@ import { SESSION_DRIVERS, type SessionDriver, type TurnOutcome } from "../src/dr
 const BB_JS = '!!js';
 
 /**
- * A fake ACP harness for both dsh and reasonix. It records every frame it
+ * A fake ACP harness for dsh and vendor-steer scenarios. It records every frame it
  * receives and answers the standard handshake; the env switches drive the
  * scenario (held turn, permission prompt, rejected config option, advertised
  * steer method).
@@ -195,7 +195,7 @@ function handle(msg) {
     else endTurn(msg.id);
     return;
   }
-  // Anything else (reasonix's vendor steer method): record it and accept.
+  // Anything else (an advertised vendor steer method): record it and accept.
   record({ kind: "steer_method", method: msg.method, sessionId: msg.params && msg.params.sessionId, text: msg.params && msg.params.prompt ? msg.params.prompt[0].text : null });
   send({ jsonrpc: "2.0", id: msg.id, result: { disposition: "queued" } });
 }
@@ -332,7 +332,7 @@ function withTimeout<T>(promise: Promise<T>, label: string, timeoutMs = 10_000):
 	]);
 }
 
-function makeHarness(agent: "dsh" | "reasonix", options: { home?: string; mockEnv?: Record<string, string>; armAnchor?: boolean } = {}): Harness {
+function makeHarness(agent: "dsh" | "codebuddy", options: { home?: string; mockEnv?: Record<string, string>; armAnchor?: boolean } = {}): Harness {
 	const bin = ADAPTERS[agent].bin;
 	const dir = makeFixtureDir({ [bin]: ACP_MOCK });
 	const logPath = path.join(dir, "session.jsonl");
@@ -793,11 +793,11 @@ test("dsh ACP session: steer is refused without a concurrent session/prompt", as
 	}
 });
 
-test("reasonix ACP session keeps steering through its advertised vendor method", async () => {
-	// Regression guard: the codebuddy/dsh fallback must not swallow a harness
+test("ACP session uses an advertised vendor steer method when present", async () => {
+	// Regression guard: the concurrent-prompt fallback must not swallow a harness
 	// that advertises a steer method of its own.
-	const harness = makeHarness("reasonix", {
-		mockEnv: { DSH_MOCK_HOLD: "1", DSH_MOCK_STEER_METHOD: "reasonix/session/steer" },
+	const harness = makeHarness("codebuddy", {
+		mockEnv: { DSH_MOCK_HOLD: "1", DSH_MOCK_STEER_METHOD: "vendor/session/steer" },
 	});
 	try {
 		await harness.start({ mode: "yolo", task: "audit the parser" });
@@ -808,7 +808,7 @@ test("reasonix ACP session keeps steering through its advertised vendor method",
 		assert.match(result.note ?? "", /disposition: queued/);
 
 		const steer = await waitFor("the vendor steer call", () => ofKind(harness.records(), "steer_method")[0]);
-		assert.equal(steer.method, "reasonix/session/steer");
+		assert.equal(steer.method, "vendor/session/steer");
 		assert.equal(steer.text, "focus on the lexer");
 		assert.equal(steer.sessionId, "s1");
 		assert.equal(ofKind(harness.records(), "prompt").length, 1, "the vendor method was replaced by a second prompt");

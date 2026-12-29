@@ -1,6 +1,6 @@
 # Fleet observability
 
-All 8 agents (`pi`/`codex`/`claude`/`qoder`/`kimi`/`codebuddy`/`reasonix`/`dsh`) degrade honestly when unreported (verified on pi 1.12.0; floor pi>=0.85).
+All 7 agents (`pi`/`codex`/`claude`/`qoder`/`kimi`/`codebuddy`/`dsh`) degrade honestly when unreported (verified on pi 1.12.0; floor pi>=0.85).
 
 ## Scope and buckets
 
@@ -20,7 +20,7 @@ Priority: `driver.currentModel`/`task.observedModel`→`dispatch.model.requested
 - `pi` one-shot (`--mode json`): `turn_end` sets `observedModel`, `contextTokens`, meter usage.
 - `codex` (`app-server`): `thread/start`/`thread/started` `thread.model`→`currentModel`; `thread/tokenUsage/updated` sets `contextTokens` (`last.totalTokens`) and `contextWindow` (`modelContextWindow`) only (never summing meter: repeats per call).
 - `claude`/`qoder` (`stream-json`): `system/init` `model` and assistant `message.model` (ignoring `<synthetic>`)→`currentModel`; `result` `modelUsage` (skip `<synthetic>`, matching key first) `contextWindow` number via getters (`parseEvent` unchanged).
-- ACP (`kimi`/`dsh`/`codebuddy`/`reasonix`): `session/new` `configOptions` model option (`id`/`configId:"model"` or `category:"model"`) `currentValue` mapped to advertised `name` if present (no invented `provider/` prefix), refreshed on `session/set_config_option` responses/`config_option_update`; `usage_update` (`used`/`size`) updates tokens/window, keeping `ctx=used/size` text.
+- ACP (`kimi`/`dsh`/`codebuddy`): `session/new` `configOptions` model option (`id`/`configId:"model"` or `category:"model"`) `currentValue` mapped to advertised `name` if present (no invented `provider/` prefix), refreshed on `session/set_config_option` responses/`config_option_update`; `usage_update` (`used`/`size`) updates tokens/window, keeping `ctx=used/size` text.
 
 External-agent never sets/caps/overrides contextWindow (pi lacks `--context-window` flag and `set_context_window` RPC); catalog or user `~/.pi/agent/models.json` (`providers.<id>.modelOverrides.<modelId>.contextWindow`/custom `models`, never mutated) sets it. Example pi 1.12.0: `kimi-coding/k3.2-flash`=`1048576` (1M), `k3-256k`=262144. Occupancy `ctx 12k/1.0M (1%)` via `formatTokensCompact` (`<1000` int, `<10k` 1-decimal `k`, `<1M` rounded `k`, `>=1M` 1-decimal `M`).
 

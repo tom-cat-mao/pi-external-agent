@@ -1015,19 +1015,14 @@ function startPersistentTask(
 }
 
 /**
- * Whether the persistent path can actually forward an effort request. reasonix
- * --acp has no effort flag at all, so an override there would be silently
- * dropped — which is exactly the misleading outcome the receipt exists to
- * prevent, so it is reported instead.
+ * Whether the persistent path forwards effort requests. Every remaining
+ * persistent dialect has a real effort channel (CLI flag or ACP config option).
  */
-export function effortForwardedOnSession(agent: AgentId): boolean {
-	return agent !== "reasonix";
+export function effortForwardedOnSession(_agent: AgentId): boolean {
+	return true;
 }
 
 export function effortSessionNote(agent: AgentId, effort: Effort): string {
-	if (agent === "reasonix") {
-		return `requested "${effort}"; NOT forwarded — reasonix --acp accepts no effort flag (the one-shot path would have passed --effort).`;
-	}
 	if (agent === "dsh") {
 		return (
 			`Set inside the ACP session as session/set_config_option reasoning_effort=${dshEffortToken(effort)} after the model is selected; ` +

@@ -73,14 +73,7 @@ test("claude persistent session: readonly -> dontAsk with stream-json", () => {
 });
 
 test("readonly enforcement labels name the real enforcer", () => {
-	// Not every CLI hands the tier to its own permission layer, so rounding
-	// everything to "harness-enforced" would claim a boundary that is not there:
-	// claude's dontAsk mode denies inside the CLI (no can_use_tool is raised),
-	// reasonix's ACP session pins no tier at all — the driver rejecting
-	// permission prompts is all that is left — and kimi's readonly stands on two
-	// named layers, its plan-mode guard and the same driver backstop.
 	assert.equal(sessionReadOnlyEnforcement("claude", "readonly"), "cli-mode");
-	assert.equal(sessionReadOnlyEnforcement("reasonix", "readonly"), "driver-rejected-prompts");
 	assert.equal(sessionReadOnlyEnforcement("kimi", "readonly"), "plan-mode-guard");
 	for (const agent of ["codex", "pi", "codebuddy", "qoder", "dsh"] as const) {
 		assert.equal(sessionReadOnlyEnforcement(agent, "readonly"), "harness-enforced", agent);
@@ -97,9 +90,6 @@ test("enforcement labels reach the receipt and expand to what the caller reads",
 	assert.equal(claude?.readOnlyEnforcement, "cli-mode");
 	assert.match(enforcementDisplay(claude!), /cli-mode \(dontAsk denies everything not pre-approved\)/);
 
-	const reasonix = receiptFromStartArgs({ agent: "reasonix", task: "audit", mode: "readonly", cwd: "/tmp" }, "/tmp");
-	assert.equal(reasonix?.readOnlyEnforcement, "driver-rejected-prompts");
-	assert.match(enforcementDisplay(reasonix!), /confines only ≤1\.38\.7; fail-open from 1\.38\.8/);
 
 	const kimi = receiptFromStartArgs({ agent: "kimi", task: "audit", mode: "readonly", cwd: "/tmp" }, "/tmp");
 	assert.equal(kimi?.readOnlyEnforcement, "plan-mode-guard");

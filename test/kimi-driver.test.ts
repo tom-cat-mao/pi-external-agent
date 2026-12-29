@@ -846,8 +846,8 @@ test("kimi ACP session write and yolo: a permission request is allowed, as those
 // ---------------------------------------------------------------------------
 
 test("configureSession: a dialect that declares none sends nothing between session/new and the prompt", async () => {
-	// reasonix and codebuddy declare no configureSession, so their start path is
-	// unchanged: spawn → initialize → session/new → prompt. The bare dialect here
+	// codebuddy declares no configureSession, so its start path is
+	// spawn → initialize → session/new → prompt. The bare dialect here
 	// keeps the default ACP entry flag, which is what makes it their stand-in.
 	const dir = makeFixtureDir({ codebuddy: KIMI_MOCK });
 	const logPath = path.join(dir, "session.jsonl");

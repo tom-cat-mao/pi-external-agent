@@ -13,12 +13,12 @@
  *
  *   PiRpcDriver           pi --mode rpc        — line JSON commands + events
  *   CodexAppServerDriver  codex app-server     — JSON-RPC 2.0, experimental
- *   AcpDriver             reasonix/codebuddy/dsh/kimi — JSON-RPC 2.0 ACP over stdio
+ *   AcpDriver             codebuddy/dsh/kimi — JSON-RPC 2.0 ACP over stdio
  *   ClaudeStreamJsonDriver claude              — LF stream-json (anthropic contract)
  *   QoderStreamJsonDriver  qoder               — LF stream-json with version gate
  *
  * Facts verified by hand on 2026-09-08 against the installed binaries
- * (pi 0.85.1, codex 0.153.4, reasonix v1.38.1, codebuddy 2.147.0), including
+ * (pi 1.12.0, codex 0.153.4, codebuddy 2.147.0), including
  * the deviations that only showed up when actually running them:
  *
  *   pi       -> the argv prompt is NOT executed in rpc mode; the task has to go
@@ -31,13 +31,6 @@
  *               turn/start. Steering requires expectedTurnId to match the active
  *               turn; turn/completed (status completed|interrupted|failed) is the
  *               settle signal and the process stays up.
- *   reasonix -> initialize advertises _meta["reasonix.io"].sessionSteer.method;
- *               read the advertised name, never hardcode it. `--acp` accepts
- *               --model but rejects --permission-mode and --effort (verified by
- *               running it: "flag provided but not defined"), so permissions are
- *               answered over session/request_permission and effort cannot be
- *               forwarded. v1.38.1 implements no cancel method at all (-32601),
- *               so cancelling falls through to the caller's SIGTERM.
  *   codebuddy-> plain ACP: steering is a second session/prompt on the active
  *               session; it lands at the next model step boundary, or becomes a
  *               follow-up if the turn is stuck inside one long tool call.
@@ -254,14 +247,6 @@ function kimiLoginHint(err: Error): string | undefined {
 export const SESSION_DRIVERS: Partial<Record<AgentId, () => SessionDriver>> = {
 	pi: () => new PiRpcDriver(),
 	codex: () => new CodexAppServerDriver(),
-	reasonix: () =>
-		new AcpDriver({
-			id: "reasonix",
-			// `--acp` rejects --permission-mode and --effort (verified v1.38.1:
-			// "flag provided but not defined"), so permissions are answered over
-			// the protocol and an effort request cannot be forwarded here.
-			baseArgv: (input) => (input.model ? ["--model", input.model] : []),
-		}),
 	codebuddy: () =>
 		new AcpDriver({
 			id: "codebuddy",

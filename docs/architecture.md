@@ -23,7 +23,7 @@ Every dispatch returns a receipt: the exact argv, the effective policy, the tran
 ## Transports
 
 - **One-shot** (`src/adapters.ts`) — a headless process per task; process exit is completion, defined by `buildDispatch` plus `parseEvent`.
-- **Persistent** (`src/drivers/`) — a long-lived stdio session whose completion signal is turn end, so follow-ups keep the conversation. Protocols (driver classes): pi rpc (`PiRpcDriver`), codex app-server (`CodexAppServerDriver`), ACP (`AcpDriver`: reasonix, codebuddy, dsh, kimi), stream-json (`ClaudeStreamJsonDriver`, `QoderStreamJsonDriver`). A driver in `SESSION_DRIVERS` (`hasSessionDriver()`) selects it; the adapter's `session` flags say whether steer / follow-up exist, and without one one-shot is the only path.
+- **Persistent** (`src/drivers/`) — a long-lived stdio session whose completion signal is turn end, so follow-ups keep the conversation. Protocols (driver classes): pi rpc (`PiRpcDriver`), codex app-server (`CodexAppServerDriver`), ACP (`AcpDriver`: codebuddy, dsh, kimi), stream-json (`ClaudeStreamJsonDriver`, `QoderStreamJsonDriver`). A driver in `SESSION_DRIVERS` (`hasSessionDriver()`) selects it; the adapter's `session` flags say whether steer / follow-up exist, and without one one-shot is the only path.
 
 ## Tool map
 

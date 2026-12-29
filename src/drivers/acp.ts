@@ -1,11 +1,8 @@
 /**
- * ACP over stdio (reasonix, codebuddy, dsh, kimi).
+ * ACP over stdio (codebuddy, dsh, kimi).
  *
- * reasonix initialize advertises _meta["reasonix.io"].sessionSteer.method; read
- * the advertised name, never hardcode it. `--acp` accepts --model but rejects
- * --permission-mode and --effort (verified v1.38.1: "flag provided but not
- * defined"), so permissions are answered over session/request_permission and
- * effort cannot be forwarded. codebuddy is plain ACP: steering is a second
+ * Vendor-advertised `_meta.*.sessionSteer.method` is read when present.
+ * codebuddy is plain ACP: steering is a second
  * session/prompt on the active session. dsh spells the same entry point as a
  * profile (`--profile acp`, verified 0.2.1-rc.2) followed by `--patch` and its
  * permission overlay; ACP allows one prompt in flight, so dsh is follow-up-only.
@@ -33,7 +30,7 @@ import {
 } from "./base.ts";
 
 // ---------------------------------------------------------------------------
-// ACP (reasonix, codebuddy, dsh, kimi)
+// ACP (codebuddy, dsh, kimi)
 // ---------------------------------------------------------------------------
 
 /** One config option session/new advertised for the new session. */
@@ -100,7 +97,7 @@ export interface AcpDialect {
 	 * OPT-IN: everything the dialect must settle on the session between
 	 * session/new and the first prompt — the mode (kimi: session/set_mode),
 	 * effort and model (both: session/set_config_option). Unset means the driver
-	 * sends nothing in that window, which is what reasonix and codebuddy do: the
+	 * sends nothing in that window, which is what codebuddy does: the
 	 * timing is the driver's, the wire calls are the dialect's.
 	 *
 	 * A rejection fails the session start with the CLI's own error, so a turn
@@ -252,9 +249,7 @@ export class AcpDriver extends BaseSessionDriver implements SessionDriver {
 		// hook), a permission request should never reach this driver at all —
 		// rule-layer denies happen silently inside codebuddy. "reject" stays as
 		// the backstop for dialects without settings enforcement, and for a
-		// first-tier harness — reasonix — it is the ONLY confinement, which is
-		// why the receipt names it rather than a harness boundary: it bites only
-		// while that CLI boots in Ask (≤1.38.7; docs/adapters.md). Note that
+		// tiers with a fail-closed dialect. Note that
 		// rejecting a codebuddy ACP request cancels the whole turn, which is
 		// exactly why readonly moved off plan mode.
 		this.autoPermission = (this.dialect.failClosedPermissionModes ?? ["readonly"]).includes(input.mode) ? "reject" : "allow";
@@ -380,8 +375,7 @@ export class AcpDriver extends BaseSessionDriver implements SessionDriver {
 	async cancel(): Promise<void> {
 		if (!this.sessionId || !this.alive) return;
 		// Best effort; the caller's SIGTERM backstop covers dialects where cancel
-		// is unimplemented. (reasonix v1.38.1 DOES honor it — verified 2026-09-08:
-		// the turn settled as cancelled ~0.2s after the notification.)
+		// is unimplemented.
 		this.notify(ACP_METHODS.sessionCancel, { sessionId: this.sessionId });
 	}
 

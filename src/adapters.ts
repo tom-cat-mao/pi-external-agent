@@ -19,7 +19,6 @@
  *   claude    -> Anthropic; Claude-Code-compatible surface via pi's own gateway, yolo default
  *                (all tiers open), driven as a stream-json persistent session.
  *                Why: .agents/notes/implemented/2026-09-19-claude-adapter-modernization.md
- *   reasonix  -> DeepSeek-native harness (prefix-cache tuned), yolo default
  *   qoder     -> yolo default, stream-json driven; steering is version-gated.
  *                Why: .agents/notes/implemented/2026-09-15-qoder-steering-version-gate.md
  *   dsh       -> DeepSeek harness; yolo default, all three tiers pinned by a
@@ -35,7 +34,6 @@
  *   kimi      -> none on the one-shot path (refused, see KIMI_ONESHOT_EFFORT_REFUSAL);
  *                inside an ACP session: session/set_config_option thinking <level>, sent
  *                verbatim and validated against the vocabulary session/new advertises
- *   reasonix  -> --effort <LEVEL> mapped onto the relay's vocabulary disabled|low|high|max
  *   qoder     -> --reasoning-effort <off|low|medium|high|xhigh|max> (no "minimal")
  *   dsh       -> none on the one-shot path (refused, see DSH_ONESHOT_EFFORT_REFUSAL);
  *                inside an ACP session: session/set_config_option reasoning_effort <off|low|high|max>
@@ -44,7 +42,7 @@
 import { fileURLToPath } from "node:url";
 import { dshOverlayPath, prepareDshLaunch, type DshProfile } from "./dsh-launch.ts";
 
-export type AgentId = "codex" | "pi" | "kimi" | "codebuddy" | "claude" | "reasonix" | "qoder" | "dsh";
+export type AgentId = "codex" | "pi" | "kimi" | "codebuddy" | "claude" | "qoder" | "dsh";
 
 /** Permission mode requested at dispatch; each adapter maps it to real CLI flags. */
 export type Mode = "readonly" | "write" | "yolo";
@@ -69,31 +67,10 @@ export function codexEffortToken(effort: Effort): string {
 }
 
 /**
- * reasonix: the configured og relay declares the DeepSeek vocabulary
- * (disabled|low|high|max); requesting anything else is a hard error there.
- * off->disabled  minimal->low  low->low  medium->high  high->high
- * xhigh->max  max->max   (xhigh->max mirrors pi's own thinkingLevelMap for
- * this exact relay model)
- */
-const REASONIX_EFFORT_TOKENS: Record<Effort, string> = {
-	off: "disabled",
-	minimal: "low",
-	low: "low",
-	medium: "high",
-	high: "high",
-	xhigh: "max",
-	max: "max",
-};
-
-export function reasonixEffortToken(effort: Effort): string {
-	return REASONIX_EFFORT_TOKENS[effort];
-}
-
-/**
  * dsh's normalized effort mapping. The ACP reasoning_effort selector is
  * model-dependent; these target tokens are validated against the selected
  * model's advertised vocabulary before the session publishes a prompt. Same
- * four target steps as the reasonix relay, so the same mapping:
+ * four target steps mapped from pi's scale:
  *   off->off  minimal->low  low->low  medium->high  high->high
  *   xhigh->max  max->max
  */
@@ -199,8 +176,7 @@ export function piExtensionPolicySuffix(options: PiExtensionOptions = {}): strin
  * How a readonly turn is really bounded, named by whoever does the bounding.
  * The target harness is not always it: claude's `dontAsk` CLI mode denies
  * every tool the user did not pre-approve before a driver permission callback
- * could be reached, and a reasonix ACP session pins no tier at all, so its
- * confinement is the driver rejecting `session/request_permission` prompts.
+ * could be reached.
  */
 export const READ_ONLY_ENFORCEMENTS = ["harness-enforced", "cli-mode", "driver-rejected-prompts", "plan-mode-guard", "not-enforced", "not-applicable"] as const;
 export type ReadOnlyEnforcement = (typeof READ_ONLY_ENFORCEMENTS)[number];
@@ -297,8 +273,8 @@ export interface Adapter {
 	/**
 	 * The enforcement a readonly turn's receipt reports, when the target
 	 * harness is not the enforcer: claude's `dontAsk` CLI mode ("cli-mode"),
-	 * or the reasonix driver rejecting permission prompts
-	 * ("driver-rejected-prompts"). Unset means the harness's own layer — a
+	 * ("driver-rejected-prompts" is kept for older receipts).
+	 * Unset means the harness's own layer — a
 	 * sandbox, a tool allowlist, settings rules — is the enforcer.
 	 */
 	readonlyEnforcement?: ReadOnlyEnforcement;
@@ -799,161 +775,6 @@ const kimiAdapter: Adapter = {
 	},
 };
 
-// ---------------------------------------------------------------------------
-// Reasonix — DeepSeek-native harness; eventwire JSONL on stdout via
-// `run --output-format stream-json`, verified by hand on 2026-08-07 against
-// reasonix v1.21.0:
-//   reasonix run --output-format stream-json --dir <cwd> \
-//     --permission-mode manual --effort low "<task>"
-// Each line is one eventwire object ({"kind": ...}); the final line is the
-// same result object as `-p --output-format json` ({type:"result", is_error,
-// result, usage}). An earlier revision of this adapter used `-p --output-format
-// json`, which emits ONLY that final object — the extension's status view had
-// nothing to show mid-run. stream-json restores live tool/message/usage events.
-//
-// Configured provider: the multi-model gateway configured in pi, whose default model is
-// og/deepseek-v4-flash; model_overrides in ~/.reasonix/config.toml select the
-// per-model wire shape (deepseek for og/deepseek-*, glm for og/glm-5.1,
-// vanilla OpenAI for dog/gpt-* and dog/grok-4.5). The adapter maps pi's
-// effort scale onto the default model's declared DeepSeek vocabulary
-// (disabled|low|high|max), so a request never hits reasonix's "not listed in
-// supported_efforts" error:
-//   off->disabled  minimal->low  low->low  medium->high  high->high
-//   xhigh->max  max->max   (xhigh->max mirrors pi's own thinkingLevelMap for
-//   this exact relay model)
-//
-// Permission mapping for the one-shot spelling below (headless approval
-// resolution is documented in CLI.md). No dispatch takes this path — reasonix
-// has a session driver, so the hub always boots `--acp` — but the mapping is
-// kept truthful for it:
-//   readonly -> manual: no prompt exists headless, so writer fallback and
-//             explicit ask decisions fail CLOSED; readers still run. The CLI
-//             is the enforcer here, unlike the ACP session.
-//   write    -> acceptEdits: file-edit tools allowed; other ask decisions
-//             (including Bash) still fail closed.
-//   yolo     -> bypassPermissions: ordinary calls run despite ask rules, but
-//             configured deny rules and the OS sandbox (bash = "enforce" in
-//             the default config) still apply — bounded yolo, not raw root.
-// ---------------------------------------------------------------------------
-
-const reasonixAdapter: Adapter = {
-	id: "reasonix",
-	bin: "reasonix",
-	provider: "DeepSeek-native (esengine/deepseek-reasonix)",
-	useFor:
-		"Execution workhorse like codex and pi, running on a DeepSeek-native harness tuned for prefix-cache " +
-		"stability. Default model is og/deepseek-v4-flash via the user's own relay; omit the model " +
-		"parameter unless a different provider is genuinely needed. " +
-		"yolo is bounded: deny rules and the OS bash sandbox still apply.",
-	defaultMode: "yolo",
-	maxMode: "yolo",
-	supportedEfforts: EFFORT_LEVELS,
-	// `reasonix --acp` (verified v1.38.1): initialize advertises
-	// _meta["reasonix.io"].sessionSteer.method, which is the only supported
-	// way to steer — never hardcode it. Note: the ACP entry point accepts
-	// --model but neither --permission-mode nor --effort, so permissions are
-	// answered over session/request_permission and effort cannot be forwarded.
-	session: {
-		steer: true,
-		followUp: true,
-		steerNote: "advertised sessionSteer method; steer_accepted injects at the next step boundary, queued_followup means it missed the turn",
-	},
-	enforcesReadOnly: true,
-	// Over ACP — the path every dispatch takes, since a session driver exists —
-	// nothing pins the tier (`acp` rejects --permission-mode), so readonly
-	// rests on this driver rejecting session/request_permission prompts. That
-	// only confines while the CLI boots sessions in Ask (≤1.38.7); from 1.38.8
-	// it hardcodes workspace-write and readonly stops confining silently.
-	readonlyEnforcement: "driver-rejected-prompts",
-	buildDispatch({ task, cwd, mode, model, effort }) {
-		const argv = ["run", "--output-format", "stream-json", "--dir", cwd];
-		const permissionMode = mode === "readonly" ? "manual" : mode === "write" ? "acceptEdits" : "bypassPermissions";
-		argv.push("--permission-mode", permissionMode);
-		if (model) argv.push("--model", model);
-		const mapped = effort ? reasonixEffortToken(effort) : undefined;
-		if (mapped) argv.push("--effort", mapped);
-		argv.push(task);
-		return {
-			argv,
-			promptArgIndex: argv.length - 1,
-			cwdForwardedToCli: true,
-			effectivePolicy: `--permission-mode ${permissionMode}` + (mode === "yolo" ? " (deny rules and OS bash sandbox still apply)" : ""),
-			// This one-shot spelling is the only path where a tier is pinned: the
-			// CLI fails ask decisions closed headless. The ACP path pins nothing
-			// and carries readonlyEnforcement above instead — see its comment.
-			readOnlyEnforcement: mode === "readonly" ? "harness-enforced" : "not-applicable",
-			model: model
-				? {
-						requested: model,
-						forwarded: true,
-						note: "Passed as --model; accepts a configured provider name, a bare model id, or a provider/model reference.",
-					}
-				: { forwarded: false, note: "No model override requested; the configured default_model applies." },
-			effort: effortReceipt(
-				effort,
-				true,
-				effort
-					? `Passed as --effort ${mapped} (mapped from "${effort}" onto the og relay's declared DeepSeek vocabulary disabled|low|high|max).`
-					: "No effort override requested; the provider's default_effort (max) applies.",
-			),
-		};
-	},
-	parseEvent(line) {
-		let obj: any;
-		try {
-			obj = JSON.parse(line);
-		} catch {
-			return null;
-		}
-
-		// Final result object — same contract as the claude family.
-		if (obj.type === "result") {
-			if (obj.is_error) return { kind: "error", text: String(obj.result ?? "unknown error") };
-			return obj.result ? { kind: "message", text: String(obj.result) } : null;
-		}
-
-		switch (obj.kind) {
-			case "message":
-				// Finalized assistant turn segment: text is the prose, reasoning the
-				// accumulated thinking. The standalone "text"/"reasoning" kinds are
-				// per-token deltas of this same content — mapping them too would flood
-				// the event log with single-token entries, so both are skipped.
-				if (obj.text) return { kind: "message", text: obj.text };
-				return obj.reasoning ? { kind: "reasoning", text: obj.reasoning } : null;
-			case "tool_dispatch": {
-				const t = obj.tool;
-				// Each call dispatches twice: a partial stub first, the full args
-				// (and diff) later. Only the finalized one carries signal.
-				if (!t || t.partial) return null;
-				return { kind: "tool", text: `${t.name ?? ""} ${String(t.args ?? "")}`.trim().slice(0, 200) };
-			}
-			case "tool_result": {
-				// Successes are noise; a failed call is worth surfacing.
-				const t = obj.tool;
-				if (t?.err) return { kind: "warning", text: `${t.name ?? "tool"} failed: ${t.err}` };
-				return null;
-			}
-			case "usage": {
-				const u = obj.usage;
-				if (!u) return null;
-				return {
-					kind: "usage",
-					text: `in=${u.promptTokens ?? 0} out=${u.completionTokens ?? 0} cached=${u.cacheHitTokens ?? 0}`,
-				};
-			}
-			case "retrying":
-				return { kind: "warning", text: `retry ${obj.retryAttempt ?? "?"}/${obj.retryMax ?? "?"}` };
-			case "notice":
-				return obj.level === "warn" && obj.text ? { kind: "warning", text: obj.text } : null;
-			default:
-				// text/reasoning (per-token deltas — see "message"), turn_started,
-				// stream_attempt, phase, tool_progress, turn_done, compaction_*,
-				// approval/ask requests, extension surfaces: no signal.
-				return null;
-		}
-	},
-};
-
 export function qoderPermissionArgs(mode: Mode): string[] {
 	const permissionMode = mode === "readonly" ? "dont_ask" : mode === "write" ? "accept_edits" : "bypass_permissions";
 	const argv = ["--permission-mode", permissionMode];
@@ -1364,7 +1185,6 @@ export const ADAPTERS: Record<AgentId, Adapter> = {
 		// still apply under dontAsk (see docs/adapters.md).
 		"cli-mode",
 	),
-	reasonix: reasonixAdapter,
 	qoder: qoderAdapter,
 	dsh: dshAdapter,
 };
