@@ -36,6 +36,14 @@ test("JSON-RPC string-id server requests reach requestCbs and can be answered", 
 	assert.equal(requests.length, 1);
 });
 
+test("JSON-RPC error with string data surfaces details in rejection message", async () => {
+	const conn = new MemoryJsonRpc();
+	const pending = conn.request("session/steer", {}, 1000);
+	const id = conn.sent.at(-1).id;
+	conn.feed({ jsonrpc: "2.0", id, error: { code: -32602, message: "Invalid params", data: "Missing or empty contentBlocks array" } });
+	await assert.rejects(pending, /Invalid params — Missing or empty contentBlocks array/);
+});
+
 test("method-first routing keeps colliding incoming request ids separate from client pending ids", async () => {
 	const conn = new MemoryJsonRpc();
 	const requests: any[] = [];

@@ -248,6 +248,7 @@ interface PendingRequest {
  * error that carries only a message surfaced exactly as it was.
  */
 function errorDataDetails(data: unknown): string {
+	if (typeof data === "string") return data.slice(0, 500);
 	if (!data || typeof data !== "object") return "";
 	const details = (data as { details?: unknown }).details;
 	if (typeof details === "string") return details.trim().slice(0, 500);
