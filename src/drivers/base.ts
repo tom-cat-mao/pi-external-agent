@@ -260,7 +260,7 @@ function errorDataDetails(data: unknown): string {
 	}
 }
 
-abstract class JsonRpcConnection extends StdioProcess {
+export abstract class JsonRpcConnection extends StdioProcess {
 	private nextId = 1;
 	private readonly pending = new Map<number, PendingRequest>();
 	private readonly notificationCbs: Array<(method: string, params: any) => void> = [];
@@ -309,12 +309,12 @@ abstract class JsonRpcConnection extends StdioProcess {
 		this.writeLine(message);
 	}
 
-	respond(id: number, result: unknown): void {
+	respond(id: number | string, result: unknown): void {
 		this.writeLine({ jsonrpc: "2.0", id, result });
 	}
 
-	respondError(id: number, message: string): void {
-		this.writeLine({ jsonrpc: "2.0", id, error: { code: -32601, message } });
+	respondError(id: number | string, message: string, code = -32601): void {
+		this.writeLine({ jsonrpc: "2.0", id, error: { code, message } });
 	}
 
 	protected override onProcessExit(): void {
@@ -343,13 +343,10 @@ abstract class JsonRpcConnection extends StdioProcess {
 		// leaves the escalation unanswered.
 		if (typeof msg.method === "string") {
 			// A message carrying both method and id is a request we must answer;
-			// without an id it is a fire-and-forget notification. Only NUMERIC
-			// ids are routed as requests: JSON-RPC 2.0 also allows string ids,
-			// and the ACP dialects (codebuddy, dsh, kimi) number their
-			// requests with integers, which is the type respond() replies in. A
-			// string-id request would fall through to the notification callback
-			// and never be answered — the ACP contract, not a case to guess at.
-			if (typeof msg.id === "number") {
+			// without an id it is a fire-and-forget notification. JSON-RPC 2.0
+			// allows numeric or string ids (codex RequestId is either); method-
+			// first routing above keeps colliding ids from reading as responses.
+			if (typeof msg.id === "number" || typeof msg.id === "string") {
 				for (const cb of this.requestCbs) cb(msg);
 				return;
 			}
