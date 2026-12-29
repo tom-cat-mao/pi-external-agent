@@ -135,6 +135,21 @@ export interface AcpDialect {
 	 * there would report guidance that was never delivered.
 	 */
 	steerViaConcurrentPrompt?: boolean;
+	/**
+	 * Vendor steering extension with its own advertisement check and response
+	 * parser (e.g. kimi `_session/steering` gated on top-level
+	 * `initialize._meta.steering.supported === true`). When declared, steer is
+	 * refused via `steerUnavailableReason` until `isSupported(init)` is true and
+	 * never falls back to a concurrent `session/prompt`.
+	 */
+	steerExtension?: {
+		method: string;
+		isSupported(init: unknown): boolean;
+		unsupportedReason: string;
+		parseResponse(res: unknown): SteerResult;
+	};
+	/** Advertise `clientCapabilities.session.notices = {}` so notices arrive as warning updates instead of message chunks. */
+	sessionNotices?: boolean;
 }
 
 /** The ACP entry flag every dialect but dsh uses. */
