@@ -1,8 +1,7 @@
 # dsh
 
-The current contract for the `dsh` harness. The supported topology starts at
-`dsh-v0.2.1-rc.2`; the extension tracks the latest tag rather than maintaining
-the path-configured settings-document shape.
+The current contract for the `dsh` harness, aligned with and verified on
+`dsh-v0.4.0-rc.1` (npm `latest` tag) over ACP composition and live turns.
 
 ## Production transport
 
@@ -29,7 +28,7 @@ symlink occupies its reserved name.
 
 An offline `dsh --profile <profile> --patch <overlay> --dump-config` probe checks
 the composed permission row, its three presets, the `defaultPreset` env
-expression, and the two env-hooked rows. The result is memoized per profile. For
+expression, and the two env-hooked rows. The result is memoized per profile, overlay path and binary (skipped for a custom probe runner); the last `--patch` layer in a row's `patched by` list is the winning patch. For
 `readonly` and `write`, any finding refuses the dispatch: the extension will not
 claim a sandbox boundary it cannot prove. `yolo` warns and continues because it
 deliberately promises no confinement.
@@ -47,12 +46,24 @@ unique case-insensitive, tail-segment, or multi-token fuzzy match against the
 advertised catalog; the extension sends only the advertised selector value.
 Ambiguous or unavailable models fail the session start with candidates.
 
-The model is set first. The returned config options are authoritative for effort:
-the normalized extension level is mapped to dsh's token (`minimal` to `low`,
-`medium` to `high`, `xhigh` to `max`) and must appear in that model's advertised
-vocabulary. Missing or unsupported levels fail the start rather than running at
-a default the caller did not request. Receipts report both overrides as
-forwarded.
+The model is set first from the advertised catalog selector (`choice.value`), and
+the returned `configOptions` are authoritative for effort. Effort resolves by
+exact-first candidates (`dshEffortCandidates`), picking the first token in that
+model's advertised `reasoning_effort` options:
+
+- `off` → `off`, `none`, `disabled` (never `""`, which is Provider default and can think);
+- `minimal` → `minimal`, `low`; `low` → `low`;
+- `medium` → `medium`, `high`; `high` → `high`;
+- `xhigh` → `xhigh`, `max`; `max` → `max`.
+
+DeepSeek native models advertise `off`, `low`, `high`, `max` (so `minimal`→`low`,
+`medium`→`high`, `xhigh`→`max` still apply there), while pi-ai routes may
+advertise `minimal`/`medium`/`xhigh` directly and match exactly. After setting
+`reasoning_effort`, driver verifies both `{ configOptions }` presence and the
+option's `currentValue` equaling the sent token. If no candidate is advertised
+(e.g. thinking-disabled models advertising only `off`, or `max` absent when only
+`xhigh` exists), start fails before any prompt. Live turns verified `effort:"off"`
+and model/context reporting on `deepseek-v4-flash`.
 
 ## Session and steering
 

@@ -38,6 +38,10 @@ Original `session/prompt` stays open across initial and steered continuation tur
 
 Logged-out `session/new` and auth failures reject `-32000` (`authRequired`) with message `Authentication required` (or with `: <detail>`). `kimiLoginHint` matches `authenticat` and appends `kimi login` guidance.
 
+## Live verification
+
+Live ACP turns on `kimi` 2.11.1 verified: readonly direct-write file guard holds (`done`, no file), `model` display label and context usage report (`contextWindow` and `contextTokens` populated), `_session/steering` returns `injected` and guidance is applied mid-turn, `effort:"low"` applies, and unadvertised `off` fails before prompt naming advertised levels.
+
 ## Known limitations
 
 - **Delegated subagent writes under readonly**: `Agent`/`AgentSwarm` are auto-approved with no ask. Subagents inherit `manual` permission but NOT plan state, and `git-cwd-write-approve` approves workspace Write/Edit without mode check or `session/request_permission` (user `allow` rules also apply). Delegated writes inside a git workspace can run under readonly unseen by driver; subagent Bash asks still reach driver and are rejected. Receipt `sessionPolicy` and matrix state this; readonly is not an OS sandbox.

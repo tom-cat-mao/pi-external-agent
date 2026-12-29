@@ -18,9 +18,10 @@ Priority: `driver.currentModel`/`task.observedModel`→`dispatch.model.requested
 
 - `pi` rpc (`--mode rpc`): pre-prompt 5s-capped best-effort/post-settle non-blocking `get_state` give `provider/id` and `model.contextWindow`; `message_end`/`turn_end` set `currentModel`/`contextTokens` (`totalTokens` else `input+output+cacheRead+cacheWrite` sum, skipped on error/aborted).
 - `pi` one-shot (`--mode json`): `turn_end` sets `observedModel`, `contextTokens`, meter usage.
-- `codex` (`app-server`): `thread/start`/`thread/started` `thread.model`→`currentModel`; `thread/tokenUsage/updated` sets `contextTokens` (`last.totalTokens`) and `contextWindow` (`modelContextWindow`) only (never summing meter: repeats per call).
-- `claude`/`qoder` (`stream-json`): `system/init` `model` and assistant `message.model` (ignoring `<synthetic>`)→`currentModel`; `result` `modelUsage` (skip `<synthetic>`, matching key first) `contextWindow` number via getters (`parseEvent` unchanged).
-- ACP (`kimi`/`dsh`/`codebuddy`): `session/new` `configOptions` model option (`id`/`configId:"model"` or `category:"model"`) `currentValue` mapped to advertised `name` if present (no invented `provider/` prefix), refreshed on `session/set_config_option` responses/`config_option_update`; `usage_update` (`used`/`size`) updates tokens/window, keeping `ctx=used/size` text.
+- `codex`: `thread/start`/`thread/started` `thread.model`→`currentModel`; `thread/tokenUsage/updated` `last.totalTokens`→`contextTokens`, `modelContextWindow`→`contextWindow` only (never meter-summed).
+- `claude`: `system/init`/`message.model`→`currentModel`; `modelUsage`→`contextWindow`; deduped main `message.usage` sum→`contextTokens` getter; meter receives positive deltas of cumulative `total_cost_usd`.
+- `qoder` (`stream-json`): `system/init`/`message.model` (skip `<synthetic>`)→`currentModel`; `modelUsage` matching-key `contextWindow`→`contextWindow` (`parseEvent` unchanged).
+- ACP (`kimi`/`dsh`/`codebuddy`): `model` `configOptions` `currentValue`→display `name` (no invented `provider/` prefix), refreshed on set responses/`config_option_update`; `usage_update` (`used`/`size`)→tokens/window (`ctx=used/size` text).
 
 External-agent never sets/caps/overrides contextWindow (pi lacks `--context-window` flag and `set_context_window` RPC); catalog or user `~/.pi/agent/models.json` (`providers.<id>.modelOverrides.<modelId>.contextWindow`/custom `models`, never mutated) sets it. Example pi 1.12.0: `kimi-coding/k3.2-flash`=`1048576` (1M), `k3-256k`=262144. Occupancy `ctx 12k/1.0M (1%)` via `formatTokensCompact` (`<1000` int, `<10k` 1-decimal `k`, `<1M` rounded `k`, `>=1M` 1-decimal `M`).
 

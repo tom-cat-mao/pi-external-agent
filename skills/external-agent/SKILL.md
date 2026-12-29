@@ -17,7 +17,7 @@ one-shot process otherwise.
 
 | Agent | Provider (`bin`) | Best use | Read-only bound by | Effort | Steer | Follow-up | Degraded |
 |---|---|---|---|---|---|---|---|
-| `codex` | OpenAI (`codex`) | Primary workhorse for code writing and task execution | harness: `--sandbox read-only` | off, minimal–xhigh | yes | yes | — |
+| `codex` | OpenAI (`codex`) | Primary workhorse for code writing and task execution | harness: `--sandbox read-only` | off, minimal–max (session checks `model/list`) | yes | yes | — |
 | `pi` | pi itself (`pi`) | Workhorse with a fully configurable model (`model` → child `--model`, fuzzy-resolved against host `modelRegistry` with optional `:thinking` suffix; ambiguous/unknown fails closed) | harness: `--tools read,grep,find,ls`; no sandbox, so write ≈ yolo | off–max | yes | yes | — |
 | `kimi` | Moonshot (`kimi`) | Execution workhorse like codex and pi; tiers over its ACP session | plan-mode guard vetoes Write/Edit + driver rejects prompts (delegated subagent writes not confined) | off–max (session only) | yes, capability-gated | yes | — |
 | `codebuddy` | Tencent (`codebuddy`) | Fast repository explorer; a full execution agent too | best effort: `dontAsk` + `--settings` rules + PreToolUse Bash hook (soft tool denies; not an OS sandbox) | off–max (ACP `thought_level` advertised; one-shot `off` refused) | yes (`session/steer`) | yes | — |
@@ -42,8 +42,9 @@ non-default modes also need a trusted startup directory.
   refused with the supported list.
 - `kimi` and dsh's ACP path forward effort per session, validated against the
   advertised vocabulary; dsh's headless one-shot spelling is not production.
-  `codex` has no dedicated flag (a `-c` config override, with `off` spelled
-  `none`); `qoder` uses `--reasoning-effort`.
+  `codex` uses `--effort` (exec) / `turn/start.effort` (`off`→`none`), checked
+  against `model/list` supported levels on sessions; `qoder` uses
+  `--reasoning-effort`.
 
 ## pi extensions
 

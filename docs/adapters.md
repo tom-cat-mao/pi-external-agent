@@ -6,10 +6,10 @@ All seven share one dispatch path; omitted mode uses the default, out-of-range i
 
 | Agent | Provider (`bin`) | Default | Modes | Read-only | Effort | Steer | Follow-up | Degraded |
 |---|---|---|---|---|---|---|---|---|
-| `codex` | OpenAI (`codex`) | yolo | readonly–yolo | yes: `--sandbox read-only` | off, minimal–xhigh | yes | yes | — |
+| `codex` | OpenAI (`codex`) | yolo | readonly–yolo | yes: `--sandbox read-only` | off, minimal–max (model-advertised) | yes | yes | — |
 | `pi` | pi itself (`pi`) | yolo | readonly–yolo | yes: `--tools read,grep,find,ls` | off–max | yes | yes | — |
 | `kimi` | Moonshot (`kimi`) | yolo | readonly–yolo | plan-mode guard vetoes Write/Edit + driver-rejected prompts (delegated subagent writes not confined) | off–max, session-only (one-shot refused) | yes, capability-gated | yes | — |
-| `codebuddy` | Tencent (`codebuddy`) | yolo | readonly–yolo | best-effort: `dontAsk` + `--settings` + Bash hook | off–max (ACP); minimal–max one-shot | yes | yes | — |
+| `codebuddy` | Tencent (`codebuddy`) | yolo | readonly–yolo | best-effort: `dontAsk` + `--settings` + Bash hook | off–max (ACP advertised); minimal–max one-shot | yes | yes | — |
 | `claude` | Anthropic (`claude`) | yolo | readonly–yolo | yes: `dontAsk` mode denies what was not pre-approved | low–max | yes | yes | statically aligned with Claude Code 2.1.358 / SDK 0.3.358; fixture-tested only, not live-tested |
 | `qoder` | Alibaba (`qodercli`) | yolo | readonly–yolo | yes: `dont_ask` + built-in tool allowlist | off, low–max (no minimal) | yes, version-gated | yes | — |
 | `dsh` | DeepSeek harness (`dsh`) | yolo | readonly–yolo | yes: dsh sandbox via `DSH_PERMISSION_MODE` over a permission-preset overlay; readonly/write escalations driver-denied | off–max, ACP advertised | no | yes | — |

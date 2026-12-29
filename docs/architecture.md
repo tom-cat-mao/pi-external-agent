@@ -5,7 +5,7 @@ Where each piece lives and how a dispatch flows.
 ## Dispatch flow
 
 1. **Registration** — `src/hub/tools.ts` registers the seven tools, `src/index.ts` wires them in; three are always active, the rest arrive on the first dispatch that runs (see Prompt surface).
-2. **Validation** — `validateDispatch(agent, mode, cwd, effort, conflictCwd)` refuses before spawning: modes outside adapter limits, effort outside its range, concurrent writes to one effective directory (isolate points it at a fresh worktree).
+2. **Validation** — `validateDispatch(agent, mode, cwd, effort, conflictCwd, piExtensions?)` refuses before spawning: modes outside adapter limits, effort outside its range, pi extension flags on non-pi or readonly, concurrent writes to one directory (isolate uses a fresh worktree).
 3. **Adapter dispatch** — `ADAPTERS[agent].buildDispatch(...)` in `src/adapters.ts` spells the argv, the prompt argument index, the effective policy, and whether model/effort overrides are forwarded.
 4. **Spawn and task registry** — the hub spawns the CLI and records it under a taskId: state, cwd, mode, transport, event log, session handle, watchdog counters.
 5. **Monitoring** — stdout lines normalize via the adapter's `parseEvent` into message/reasoning/tool/usage/warning/error events, feeding status, notifications, and the final answer.
@@ -23,7 +23,7 @@ Every dispatch returns a receipt: the exact argv, the effective policy, the tran
 ## Transports
 
 - **One-shot** (`src/adapters.ts`) — a headless process per task; process exit is completion, defined by `buildDispatch` plus `parseEvent`.
-- **Persistent** (`src/drivers/`) — a long-lived stdio session whose completion signal is turn end, so follow-ups keep the conversation. Protocols (driver classes): pi rpc (`PiRpcDriver`), codex app-server (`CodexAppServerDriver`), ACP (`AcpDriver`: codebuddy, dsh, kimi), stream-json (`ClaudeStreamJsonDriver`, `QoderStreamJsonDriver`). A driver in `SESSION_DRIVERS` (`hasSessionDriver()`) selects it; the adapter's `session` flags say whether steer / follow-up exist, and without one one-shot is the only path.
+- **Persistent** (`src/drivers/`) — a long-lived stdio session settling at turn end, keeping context for follow-ups. Drivers: pi rpc (`PiRpcDriver`), codex app-server (`CodexAppServerDriver`), ACP (`AcpDriver`: codebuddy, dsh, kimi), stream-json (`ClaudeStreamJsonDriver`, `QoderStreamJsonDriver`). `SESSION_DRIVERS` selects one; adapter `session` flags plus runtime `driver.steerUnavailableReason` gate steer/follow-up (else one-shot runs).
 
 ## Tool map
 
