@@ -476,6 +476,8 @@ export function enforcementDisplay(receipt: DispatchReceipt): string {
 	switch (receipt.readOnlyEnforcement) {
 		case "harness-enforced":
 			return "harness-enforced";
+		case "best-effort":
+			return "best-effort (settings deny rules + read-only Bash hook heuristic; not an OS sandbox)";
 		case "cli-mode":
 			return "cli-mode (dontAsk denies everything not pre-approved)";
 		case "driver-rejected-prompts":

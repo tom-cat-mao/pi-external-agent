@@ -40,6 +40,7 @@ import path from "node:path";
 import { ADAPTERS, EFFORT_LEVELS, type Effort, type Mode } from "../src/adapters.ts";
 import { DSH_OVERLAY_NAME, dshCompositionWarnings, dshOverlayContent, resetDshCompositionGuard } from "../src/dsh-launch.ts";
 import { SESSION_DRIVERS, type SessionDriver, type TurnOutcome } from "../src/drivers/index.ts";
+import { AcpDriver } from "../src/drivers/acp.ts";
 
 const BB_JS = '!!js';
 
@@ -316,7 +317,10 @@ function withTimeout<T>(promise: Promise<T>, label: string, timeoutMs = 10_000):
 	]);
 }
 
-function makeHarness(agent: "dsh" | "codebuddy", options: { home?: string; mockEnv?: Record<string, string>; armAnchor?: boolean } = {}): Harness {
+function makeHarness(
+	agent: "dsh" | "codebuddy",
+	options: { home?: string; mockEnv?: Record<string, string>; armAnchor?: boolean; bareDialect?: boolean } = {},
+): Harness {
 	const bin = ADAPTERS[agent].bin;
 	const dir = makeFixtureDir({ [bin]: ACP_MOCK });
 	const logPath = path.join(dir, "session.jsonl");
@@ -334,7 +338,7 @@ function makeHarness(agent: "dsh" | "codebuddy", options: { home?: string; mockE
 	// fixture home so the fixture `dsh` is never asked to compose a config.
 	if (agent === "dsh" && options.home && options.armAnchor !== false) armedAnchor(options.home);
 
-	const driver = SESSION_DRIVERS[agent]!();
+	const driver = options.bareDialect ? new AcpDriver({ id: agent, baseArgv: () => [] }) : SESSION_DRIVERS[agent]!();
 	const settled = new Promise<TurnOutcome>((resolve) => driver.onTurnEnd(resolve));
 
 	return {
@@ -895,6 +899,7 @@ test("ACP session uses an advertised vendor steer method when present", async ()
 	// Regression guard: the concurrent-prompt fallback must not swallow a harness
 	// that advertises a steer method of its own.
 	const harness = makeHarness("codebuddy", {
+		bareDialect: true,
 		mockEnv: { DSH_MOCK_HOLD: "1", DSH_MOCK_STEER_METHOD: "vendor/session/steer" },
 	});
 	try {

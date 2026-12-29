@@ -14,7 +14,8 @@
  *                every permission flag and forces Never Ask, so that spelling is yolo-only.
  *                Why: .agents/notes/implemented/2026-09-21-kimi-acp-driver.md
  *   codebuddy -> Tencent; Claude-Code-compatible surface, yolo default (all tiers open);
- *                readonly runs default mode with a runtime-built --settings hook.
+ *                ACP session tiers are dontAsk/acceptEdits/fullAccess (one-shot yolo is
+ *                bypassPermissions); readonly adds --settings rules + Bash hook.
  *                Why: .agents/notes/implemented/2026-09-07-codebuddy-readonly-hook.md
  *   claude    -> Anthropic; Claude-Code-compatible surface via pi's own gateway, yolo default
  *                (all tiers open), driven as a stream-json persistent session.
@@ -28,7 +29,9 @@
  *
  * Effort flags as currently supported (hub/registry.ts refuses anything else):
  *   pi        -> --thinking <off|minimal|low|medium|high|xhigh|max>
- *   codebuddy -> --effort <minimal|low|medium|high|xhigh|max>
+ *   codebuddy -> --effort <minimal|low|medium|high|xhigh|max> on one-shot ("off" refused
+ *                there); inside an ACP session session/set_config_option thought_level
+ *                (<disabled|minimal|low|medium|high|xhigh|max>) validated per model
  *   claude    -> --effort <low|medium|high|xhigh|max>
  *   codex     -> --effort <off|minimal|low|medium|high|xhigh|max> (0.180 exec flag, aliases reasoning_effort; "off" -> "none")
  *   kimi      -> none on the one-shot path (refused, see KIMI_ONESHOT_EFFORT_REFUSAL);
@@ -210,7 +213,15 @@ export function piExtensionPolicySuffix(options: PiExtensionOptions = {}): strin
  * every tool the user did not pre-approve before a driver permission callback
  * could be reached.
  */
-export const READ_ONLY_ENFORCEMENTS = ["harness-enforced", "cli-mode", "driver-rejected-prompts", "plan-mode-guard", "not-enforced", "not-applicable"] as const;
+export const READ_ONLY_ENFORCEMENTS = [
+	"harness-enforced",
+	"best-effort",
+	"cli-mode",
+	"driver-rejected-prompts",
+	"plan-mode-guard",
+	"not-enforced",
+	"not-applicable",
+] as const;
 export type ReadOnlyEnforcement = (typeof READ_ONLY_ENFORCEMENTS)[number];
 
 export interface AdapterDispatch {
@@ -569,23 +580,23 @@ function parseClaudeFamilyStreamLine(line: string): AgentEvent | null {
 }
 
 /**
- * Runtime-built `--settings` JSON for the codebuddy readonly tier. Replaces the
- * old plan-mode mapping (verified 2026-09-09 against codebuddy 2.147.0 ACP):
- * settings-injected permissions.allow/deny and hooks.PreToolUse are fully
- * honored under --acp, and a rule-layer deny is a SILENT refusal — no prompt,
- * no request_permission round-trip, the turn continues. plan mode, by contrast,
- * dies wholesale when the driver auto-rejects its permission request.
- * (--disallowedTools is ignored under ACP; everything must go through
- * --settings.) The Bash hook path is resolved from this module's directory at
- * call time, so it stays correct wherever the extension is installed.
+ * Runtime-built `--settings` JSON for the codebuddy readonly tier (ACP session
+ * runs under dontAsk; one-shot default mode passes the same settings). Verified
+ * on CodeBuddy 2.192 ACP: settings allow/deny rules, subagent tool denies
+ * (Agent/Task/DelegateTool) and the PreToolUse Bash hook deny silently — no
+ * request_permission round-trip, and the turn keeps running. --settings cannot
+ * passes rules inline without writing user settings files, and Bash stays out
+ * of permissions.deny so the hook runs to classify read-only commands.
+ * The Bash hook path is resolved from this module's directory at call time, so
+ * it stays correct wherever the extension is installed.
  */
 export function buildReadonlySettings(): string {
 	const hookPath = fileURLToPath(new URL("../hooks/codebuddy-readonly.js", import.meta.url));
 	const quotedHookPath = `'${hookPath.replaceAll("'", `'\\''`)}'`;
 	return JSON.stringify({
 		permissions: {
-			allow: ["Read", "Grep", "Glob", "LS", "WebSearch", "WebFetch"],
-			deny: ["Edit", "Write", "MultiEdit", "NotebookEdit"],
+			allow: ["Read", "Grep", "Glob", "NotebookRead", "WebSearch", "WebFetch"],
+			deny: ["Edit", "Write", "MultiEdit", "NotebookEdit", "NotebookWrite", "PowerShell", "Agent", "Task", "DelegateTool"],
 		},
 		hooks: {
 			PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: `node ${quotedHookPath}` }] }],
@@ -1217,6 +1228,69 @@ export function claudeSessionPolicy(mode: Mode): string {
 	return "persistent claude stream-json: --permission-mode bypassPermissions with --permission-prompts host. Permission checks are bypassed in the CLI and any residual host can_use_tool prompts (for example explicit ask rules or safety checks) are auto-allowed by the driver.";
 }
 
+const CODEBUDDY_ONESHOT_EFFORT_OFF_REFUSAL =
+	'codebuddy one-shot passes effort as --effort <minimal|low|medium|high|xhigh|max>, and the CLI silently ignores "--effort off" ' +
+	"(verified 2.192.0). Thinking-off is applied over the persistent ACP session as session/set_config_option thought_level=disabled " +
+	"when the selected model advertises it. Drop effort or run codebuddy over its persistent session.";
+
+function codebuddySessionPolicy(mode: Mode): string {
+	if (mode === "readonly") {
+		return (
+			"CodeBuddy ACP readonly: --permission-mode dontAsk + --settings allow/deny rules (write tools, PowerShell and Agent/Task/DelegateTool denied) " +
+			"+ PreToolUse read-only Bash hook (dontAsk and hook denies are silent tool refusals that keep the turn alive; Bash hook allows are heuristic " +
+			"best-effort, not an OS sandbox; driver selects reject on stray permission asks, which denies and cancels that prompt turn on CLI stdio)"
+		);
+	}
+	if (mode === "write") {
+		return (
+			"CodeBuddy ACP write: --permission-mode acceptEdits + driver allows residual permission asks with allow_once. " +
+			"Not a workspace-write boundary: acceptEdits auto-approves Edit tools without a directory check, and Bash asks are driver-allowed."
+		);
+	}
+	return (
+		"CodeBuddy ACP yolo: --permission-mode fullAccess (session mode=fullAccess, skips permission and dangerous-command prompts; " +
+		"permissions.deny still highest priority). Steer uses session/steer with contentBlocks."
+	);
+}
+
+const codebuddyBase = claudeFamily(
+	"codebuddy",
+	"codebuddy",
+	"Tencent CodeBuddy",
+	"Fast repository explorer that leans toward codebase understanding and locating feature modules, " +
+		"but is a full execution agent too: all tiers open, yolo by default (fullAccess over ACP, bypassPermissions one-shot).",
+	// Session path supports off via thought_level=disabled when the selected model advertises it;
+	// one-shot --effort off is refused in buildDispatch below.
+	EFFORT_LEVELS,
+	"stream-json",
+	"bypassPermissions",
+	undefined,
+	{
+		steer: true,
+		followUp: true,
+		steerNote:
+			"session/steer RPC with contentBlocks: steered:true queues guidance into the active turn for the next model step boundary (not confirmed applied); steered:false is not applied",
+	},
+	buildReadonlySettings,
+	false,
+	"best-effort",
+);
+
+const codebuddyAdapter: Adapter = {
+	...codebuddyBase,
+	sessionPolicy: codebuddySessionPolicy,
+	buildDispatch(input) {
+		const dispatch = codebuddyBase.buildDispatch(input);
+		if (input.effort !== "off") return dispatch;
+		return {
+			...dispatch,
+			argv: dispatch.argv.filter((token, index, all) => token !== "--effort" && all[index - 1] !== "--effort"),
+			effort: effortReceipt(input.effort, false, `NOT forwarded on one-shot: ${CODEBUDDY_ONESHOT_EFFORT_OFF_REFUSAL}`),
+			refusal: CODEBUDDY_ONESHOT_EFFORT_OFF_REFUSAL,
+		};
+	},
+};
+
 export const ADAPTERS: Record<AgentId, Adapter> = {
 	codex: codexFamily(
 		"codex",
@@ -1233,33 +1307,7 @@ export const ADAPTERS: Record<AgentId, Adapter> = {
 	),
 	pi: piAdapter,
 	kimi: kimiAdapter,
-	codebuddy: claudeFamily(
-		"codebuddy",
-		"codebuddy",
-		"Tencent CodeBuddy",
-		"Fast repository explorer that leans toward codebase understanding and locating feature modules, " +
-			"but is a full execution agent too: all tiers open, yolo (bypassPermissions) by default like codex.",
-		["minimal", "low", "medium", "high", "xhigh", "max"],
-		// stream-json: the json format is pretty-printed multi-line and defeats
-		// line-framed parsing (the lost-answer bug fixed on 2026-08-17).
-		"stream-json",
-		"bypassPermissions",
-		undefined,
-		// `codebuddy --acp` (verified 2.147.0): --permission-mode, --model and
-		// --effort are all accepted alongside --acp. Steering is a second
-		// session/prompt while the turn is active; it lands at the next model
-		// step boundary, or becomes a follow-up if the turn is inside one long
-		// tool call.
-		{
-			steer: true,
-			followUp: true,
-			steerNote: "second session/prompt on the active session; injected at the next model step boundary",
-		},
-		// Readonly maps to default mode + runtime-built --settings (silent deny
-		// rules + Bash hook) instead of plan mode, whose auto-rejected permission
-		// requests cancel an ACP turn outright.
-		buildReadonlySettings,
-	),
+	codebuddy: codebuddyAdapter,
 	claude: {
 		...claudeFamily(
 			"claude",

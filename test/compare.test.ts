@@ -329,11 +329,11 @@ test("compare: a refused spec is recorded while the other specs still run", asyn
 			{
 				task: "summarize the entry points",
 				agents: [
-					// Two specs the hub refuses before anything spawns — codebuddy does
+					// Two specs the hub refuses before anything spawns — claude does
 					// not offer "off", qoder does not offer "minimal" — so the one
 					// spec that can run still does. (compare drops non-EFFORT_LEVELS
 					// strings before validation, so "bogus" would never be refused.)
-					{ agent: "codebuddy", mode: "readonly", effort: "off" },
+					{ agent: "claude", mode: "readonly", effort: "off" },
 					{ agent: "qoder", mode: "readonly", effort: "minimal" },
 					{ agent: "claude", mode: "readonly" },
 				],
@@ -344,7 +344,7 @@ test("compare: a refused spec is recorded while the other specs still run", asyn
 		const results = compared.details.results;
 		assert.equal(results.length, 3);
 		assert.equal(results[0].refused, true);
-		assert.match(results[0].reason, /codebuddy supports effort levels minimal, low, medium, high, xhigh, max \(requested "off"\)/);
+		assert.match(results[0].reason, /claude supports effort levels low, medium, high, xhigh, max \(requested "off"\)/);
 		assert.equal(results[0].taskId, undefined);
 		assert.equal(results[0].state, undefined);
 		assert.equal(results[1].refused, true);
@@ -354,8 +354,8 @@ test("compare: a refused spec is recorded while the other specs still run", asyn
 		assert.equal(results[2].answer, "CLAUDE-ANSWER");
 
 		const text = compared.content[0].text;
-		assert.match(text, /\[1\] codebuddy · refused/);
-		assert.match(text, /Refused: codebuddy supports effort levels/);
+		assert.match(text, /\[1\] claude · refused/);
+		assert.match(text, /Refused: claude supports effort levels/);
 		assert.match(text, /summary: 3 specs · 2 refused · 1 dispatched · 1 done/);
 	} finally {
 		await call("external_agent_stop", { all: true });

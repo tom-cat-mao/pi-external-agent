@@ -16,7 +16,8 @@ import { chmodSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from 
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { ADAPTERS, AGENT_IDS } from "../src/adapters.ts";
-import { SESSION_DRIVERS } from "../src/drivers/index.ts";
+import { SESSION_DRIVERS, codebuddyEffortToken, codebuddyModeId } from "../src/drivers/index.ts";
+import { effortSessionNote, modelSessionNote } from "../src/hub/registry.ts";
 import type { AgentId, Effort } from "../src/adapters.ts";
 
 function effortPayload(argv: string[]): string | undefined {
@@ -138,10 +139,27 @@ test("persistent pi rpc: omitted effort adds no --thinking; explicit level is fo
 	assert.equal(effortPayload(driver.buildArgv({ task: "t", cwd: "/tmp", mode: "yolo", effort: "off" })), "off");
 });
 
-test("persistent codebuddy ACP: omitted effort adds no --effort; explicit level is forwarded", () => {
+test("one-shot codebuddy: effort off is refused because CLI ignores --effort off", () => {
+	const dispatch = ADAPTERS.codebuddy.buildDispatch({ task: "t", cwd: "/tmp", mode: "yolo", effort: "off" });
+	assert.equal(effortPayload(dispatch.argv), undefined);
+	assert.equal(dispatch.effort.forwarded, false);
+	assert.match(dispatch.refusal ?? "", /thought_level=disabled/);
+	assert.ok(ADAPTERS.codebuddy.supportedEfforts?.includes("off"));
+});
+
+test("persistent codebuddy ACP: effort is never in argv (sent via session thought_level)", () => {
 	const driver = SESSION_DRIVERS.codebuddy!();
 	assert.equal(effortPayload(driver.buildArgv({ task: "t", cwd: "/tmp", mode: "yolo" })), undefined);
-	assert.equal(effortPayload(driver.buildArgv({ task: "t", cwd: "/tmp", mode: "yolo", effort: "high" })), "high");
+	assert.equal(effortPayload(driver.buildArgv({ task: "t", cwd: "/tmp", mode: "yolo", effort: "high" })), undefined);
+	assert.equal(effortPayload(driver.buildArgv({ task: "t", cwd: "/tmp", mode: "yolo", effort: "off" })), undefined);
+	assert.equal(codebuddyEffortToken("off"), "disabled");
+	assert.equal(codebuddyEffortToken("minimal"), "minimal");
+	assert.equal(codebuddyModeId("readonly"), "dontAsk");
+	assert.equal(codebuddyModeId("write"), "acceptEdits");
+	assert.equal(codebuddyModeId("yolo"), "fullAccess");
+	assert.match(effortSessionNote("codebuddy", "off"), /thought_level=disabled/);
+	assert.match(effortSessionNote("codebuddy", "off"), /session start fails/);
+	assert.match(modelSessionNote("codebuddy", "m1"), /session\/set_config_option model=m1/);
 });
 
 const CODEX_MOCK = `#!/usr/bin/env node

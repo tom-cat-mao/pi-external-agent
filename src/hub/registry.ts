@@ -23,6 +23,7 @@ import {
 	SESSION_DRIVERS,
 	STEER_AGENT_IDS,
 	hasSessionDriver,
+	codebuddyEffortToken,
 	kimiThinkingToken,
 	type SessionDriver,
 	type SteerResult,
@@ -1023,6 +1024,13 @@ export function effortForwardedOnSession(_agent: AgentId): boolean {
 }
 
 export function effortSessionNote(agent: AgentId, effort: Effort): string {
+	if (agent === "codebuddy") {
+		return (
+			`Set inside the ACP session after model selection as session/set_config_option thought_level=${codebuddyEffortToken(effort)} ` +
+			`(off maps to disabled); the token is validated against the selected model's advertised thought_level options and verified by echoed ` +
+			"currentValue; on an unadvertised or missing thought_level option the session start fails before any prompt."
+		);
+	}
 	if (agent === "dsh") {
 		return (
 			`Set inside the ACP session after model selection via session/set_config_option reasoning_effort: ` +
@@ -1057,6 +1065,12 @@ export function modelForwardedOnSession(agent: AgentId): boolean {
 }
 
 export function modelSessionNote(agent: AgentId, model: string): string {
+	if (agent === "codebuddy") {
+		return (
+			`Set inside the ACP session as session/set_config_option model=${model}; "${model}" is checked against the model options advertised ` +
+			"in session and verified by echoed currentValue, or the start is refused before any prompt."
+		);
+	}
 	if (agent === "dsh") {
 		return (
 			`Set inside the ACP session as session/set_config_option model; "${model}" is resolved against ` +

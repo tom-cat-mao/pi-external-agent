@@ -17,8 +17,8 @@
  *   ClaudeStreamJsonDriver claude              — LF stream-json (anthropic contract)
  *   QoderStreamJsonDriver  qoder               — LF stream-json with version gate
  *
- * Facts verified by hand on 2026-09-08 against the installed binaries
- * (pi 1.12.0, codex 0.153.4, codebuddy 2.147.0), including
+ * Facts verified by hand against the installed binaries
+ * (pi 1.12.0, codex 0.153.4, codebuddy 2.192.0), including
  * the deviations that only showed up when actually running them:
  *
  *   pi       -> the argv prompt is NOT executed in rpc mode; the task has to go
@@ -31,9 +31,11 @@
  *               turn/start. Steering requires expectedTurnId to match the active
  *               turn; turn/completed (status completed|interrupted|failed) is the
  *               settle signal and the process stays up.
- *   codebuddy-> plain ACP: steering is a second session/prompt on the active
- *               session; it lands at the next model step boundary, or becomes a
- *               follow-up if the turn is stuck inside one long tool call.
+ *   codebuddy-> ACP (--acp, verified 2.192.0): tiers via --permission-mode
+ *               (dontAsk/acceptEdits/fullAccess) verified by session/set_config_option
+ *               mode; model and thought_level set per session against advertised
+ *               configOptions; steering is session/steer with contentBlocks and
+ *               {steered:true|false}, never a concurrent session/prompt.
  *   dsh      -> `--profile acp` (verified 0.4.0-rc.1): standard ACP v1, with
  *               sessionCapabilities close/list/resume and no advertised steer
  *               method. One prompt may be in flight, so steering is explicitly
@@ -263,6 +265,53 @@ function kimiLoginHint(err: Error): string | undefined {
 	return `${err.message} — kimi is not signed in. Run \`kimi login\` and retry.`;
 }
 
+// ---------------------------------------------------------------------------
+// codebuddy session vocabulary (verified on 2.192.0)
+// ---------------------------------------------------------------------------
+
+export function codebuddyModeId(mode: Mode): string {
+	if (mode === "readonly") return "dontAsk";
+	if (mode === "write") return "acceptEdits";
+	return "fullAccess";
+}
+
+export function codebuddyEffortToken(effort: Effort): string {
+	// CodeBuddy thought_level spells Off "disabled"; other levels use their own names.
+	return effort === "off" ? "disabled" : effort;
+}
+
+function findCodebuddyConfigOption(configOptions: AcpConfigOption[], id: string, category?: string): AcpConfigOption | undefined {
+	return configOptions.find(
+		(entry) =>
+			entry &&
+			typeof entry === "object" &&
+			(entry.id === id || entry.configId === id || (category !== undefined && entry.category === category)),
+	);
+}
+
+function codebuddyFlatValues(option: AcpConfigOption | undefined): string[] {
+	if (!option) return [];
+	const values: string[] = [];
+	if (Array.isArray(option.values)) {
+		for (const value of option.values) if (typeof value === "string" && value) values.push(value);
+	}
+	const visit = (raw: unknown): void => {
+		if (!Array.isArray(raw)) return;
+		for (const entry of raw) {
+			if (typeof entry === "string") {
+				if (entry) values.push(entry);
+				continue;
+			}
+			if (!entry || typeof entry !== "object") continue;
+			const record = entry as { value?: unknown; options?: unknown };
+			if (Array.isArray(record.options)) visit(record.options);
+			else if (typeof record.value === "string" && record.value) values.push(record.value);
+		}
+	};
+	visit(option.options);
+	return values;
+}
+
 /**
  * Agents that run over a persistent session. Everything else keeps the
  * one-shot spawn path in hub/registry.ts.
@@ -274,20 +323,85 @@ export const SESSION_DRIVERS: Partial<Record<AgentId, () => SessionDriver>> = {
 		new AcpDriver({
 			id: "codebuddy",
 			baseArgv: (input) => {
-				// Readonly is NOT plan mode: a plan-mode permission request, once
-				// auto-rejected by this driver, cancels the ENTIRE turn (verified
-				// 2026-09-09), making readonly delegation unusable. Instead: default
-				// mode + runtime-built --settings whose allow/deny rules and
-				// PreToolUse Bash hook deny silently — no request_permission ever
-				// reaches the driver. (--disallowedTools is ignored under ACP;
-				// everything must go through --settings.)
-				const argv =
-					input.mode === "readonly"
-						? ["--permission-mode", "default", "--settings", buildReadonlySettings()]
-						: ["--permission-mode", input.mode === "write" ? "acceptEdits" : "bypassPermissions"];
-				if (input.model) argv.push("--model", input.model);
-				if (input.effort) argv.push("--effort", input.effort);
-				return argv;
+				// Mode is pinned at spawn and verified via session/set_config_option in
+				// configureSession. Model and effort travel per session so thought_level
+				// options are validated for the selected model (CLI --effort off is
+				// silently ignored by CodeBuddy 2.192).
+				if (input.mode === "readonly") {
+					return ["--permission-mode", "dontAsk", "--settings", buildReadonlySettings()];
+				}
+				return ["--permission-mode", codebuddyModeId(input.mode)];
+			},
+			steerViaConcurrentPrompt: false,
+			steerRpc: {
+				method: ACP_METHODS.sessionSteer,
+				buildParams: (message) => ({ contentBlocks: [{ type: "text", text: message }] }),
+				parseResponse: (res) => {
+					const record = res && typeof res === "object" ? (res as Record<string, unknown>) : undefined;
+					if (record?.steered === true) {
+						return {
+							accepted: true,
+							note: "accepted by codebuddy session/steer (steered:true); queued for the active turn at the next model step boundary (not confirmed model-applied yet)",
+						};
+					}
+					const reason = typeof record?.reason === "string" ? record.reason : undefined;
+					return {
+						accepted: false,
+						reason: `codebuddy session/steer not applied (${reason ?? "not steerable"}): active turn already ended or is not steerable`,
+					};
+				},
+			},
+			configureSession: async ({ sessionId, mode, effort, model, configOptions, call }) => {
+				let advertised = configOptions;
+				const modeId = codebuddyModeId(mode);
+				const modeRes = await call(ACP_METHODS.sessionSetConfigOption, { sessionId, configId: "mode", value: modeId });
+				if (!Array.isArray(modeRes?.configOptions)) {
+					throw new Error(`codebuddy session/set_config_option mode did not return configOptions; cannot verify mode "${modeId}" before prompt`);
+				}
+				advertised = modeRes.configOptions as AcpConfigOption[];
+				const actualMode = findCodebuddyConfigOption(advertised, "mode", "mode")?.currentValue;
+				if (actualMode !== modeId) {
+					throw new Error(`codebuddy session mode after set_config_option is "${String(actualMode)}", expected "${modeId}"`);
+				}
+
+				if (model) {
+					const offeredModels = codebuddyFlatValues(findCodebuddyConfigOption(advertised, "model", "model"));
+					// CodeBuddy accepts unknown model strings without error, so validate against advertised options.
+					if (!offeredModels.includes(model)) {
+						throw new Error(
+							`codebuddy model "${model}" is not advertised by this session (available: ${offeredModels.join(", ") || "none"}). Refusing start.`,
+						);
+					}
+					const modelRes = await call(ACP_METHODS.sessionSetConfigOption, { sessionId, configId: "model", value: model });
+					if (Array.isArray(modelRes?.configOptions)) advertised = modelRes.configOptions as AcpConfigOption[];
+					const actualModel = findCodebuddyConfigOption(advertised, "model", "model")?.currentValue;
+					if (actualModel !== model) {
+						throw new Error(`codebuddy model after set_config_option is "${String(actualModel)}", expected "${model}"`);
+					}
+				}
+
+				if (effort) {
+					const token = codebuddyEffortToken(effort);
+					// Read thought_level AFTER model set: its options are model-specific and the server accepts unadvertised levels.
+					const thoughtOption = findCodebuddyConfigOption(advertised, "thought_level");
+					const offered = codebuddyFlatValues(thoughtOption);
+					if (!thoughtOption || !offered.includes(token)) {
+						const currentModel = String(findCodebuddyConfigOption(advertised, "model", "model")?.currentValue ?? model ?? "session-default");
+						throw new Error(
+							`codebuddy does not offer thought_level "${token}" on model "${currentModel}" (effort "${effort}", model-dependent options); ` +
+								`advertised thought_level values: ${offered.join(", ") || "none"}. Refusing start rather than dropping effort.`,
+						);
+					}
+					const effortRes = await call(ACP_METHODS.sessionSetConfigOption, { sessionId, configId: "thought_level", value: token });
+					if (!Array.isArray(effortRes?.configOptions)) {
+						throw new Error(`codebuddy session/set_config_option thought_level "${token}" did not return configOptions to verify`);
+					}
+					advertised = effortRes.configOptions as AcpConfigOption[];
+					const actualEffort = findCodebuddyConfigOption(advertised, "thought_level")?.currentValue;
+					if (actualEffort !== token) {
+						throw new Error(`codebuddy thought_level after set_config_option is "${String(actualEffort)}", expected "${token}"`);
+					}
+				}
 			},
 		}),
 	claude: () => new ClaudeStreamJsonDriver(),

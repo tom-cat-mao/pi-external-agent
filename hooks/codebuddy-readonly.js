@@ -1,52 +1,125 @@
 #!/usr/bin/env node
-// CodeBuddy PreToolUse hook: read-only policy. Prints a permissionDecision on stdout.
-// Input on stdin: { tool_name, tool_input } (claude-code hook protocol).
+// CodeBuddy PreToolUse read-only hook: allowlisted read tools and heuristic read-only Bash commands.
 const SAFE_CMDS = new Set([
   "ls", "cat", "head", "tail", "grep", "rg", "egrep", "fgrep", "find", "pwd", "echo", "printf",
-  "wc", "file", "stat", "tree", "jq", "which", "whereis", "env", "printenv", "date", "uname",
+  "wc", "file", "stat", "tree", "jq", "which", "whereis", "printenv", "date", "uname",
   "basename", "dirname", "realpath", "readlink", "sort", "uniq", "diff", "comm", "tr", "cut",
-  "awk", "sed", "column", "less", "more", "man", "tldr", "du", "df", "ps", "whoami", "id",
-  "git", "gh", "node", "python3", "python", "bun", "npm", "npx", "tsc",
+  "column", "du", "df", "ps", "whoami", "id",
 ]);
-const GIT_SUBCMDS_WRITE = /^(push|commit|add|rm|mv|checkout|reset|rebase|merge|pull|fetch|clone|init|config|tag|branch -[dD]|stash|apply|cherry-pick|revert|clean)\b/;
-const DANGEROUS = /(^|\s)(rm|rmdir|mv|cp|chmod|chown|sudo|dd|mkfs|mount|umount|kill|killall|pkill|curl|wget|nc|ncat|ssh|scp|rsync|crontab|launchctl|brew|pip|pip3|gem|cargo|make|docker|kubectl|helm|terraform|ansible|systemctl|service|apt|apt-get|yum|dnf|pacman|nohup|xargs|eval|exec|source|\.)\s/;
-const REDIRECT = /(>>?|<<<?|&>)/;
+const GIT_READ_SUBCMDS = new Set([
+  "status", "diff", "log", "show", "rev-parse", "ls-files", "ls-tree", "cat-file",
+  "grep", "rev-list", "describe", "name-rev", "for-each-ref",
+]);
+const FIND_WRITE_FLAGS = /^(-delete|-exec|-execdir|-ok|-okdir|-fls|-fprint|-fprint0|-fprintf)$/;
+const FORBIDDEN_TOKENS = /(?:^|\s)(--output(?:=|\s|$)|--exec(?:=|\s|$))/;
+
+function allowedGit(subTokens) {
+  // tokens[0] === "git"; reject config/exec overrides, only skip -C <dir> and read-only globals
+  let i = 1;
+  while (i < subTokens.length) {
+    const t = subTokens[i];
+    if (t === "-C") {
+      if (!subTokens[i + 1] || subTokens[i + 1].startsWith("-")) return false;
+      i += 2;
+      continue;
+    }
+    if (t === "--no-pager" || t === "--no-color" || t === "--literal-pathspecs") { i += 1; continue; }
+    break;
+  }
+  const sub = subTokens[i];
+  if (!sub || !GIT_READ_SUBCMDS.has(sub)) {
+    if (sub === "branch") {
+      const rest = subTokens.slice(i + 1);
+      const okFlags = new Set(["-a", "-r", "-l", "--all", "--remotes", "--list", "--show-current", "-v", "-vv", "--verbose", "--no-color"]);
+      return rest.every((t) => okFlags.has(t));
+    }
+    if (sub === "tag") {
+      const rest = subTokens.slice(i + 1);
+      if (!rest.some((t) => t === "-l" || t === "--list")) return false;
+      return rest.every((t, idx) => t === "-l" || t === "--list" || (idx === 1 && rest[0] !== "-l" ? false : !t.startsWith("-")));
+    }
+    if (sub === "remote") {
+      const rest = subTokens.slice(i + 1);
+      return rest.length === 1 && rest[0] === "-v" || (rest.length === 2 && rest[0] === "get-url" && !rest[1].startsWith("-"));
+    }
+    return false;
+  }
+  return true;
+}
+
+function allowedSimple(cmdName, subTokens) {
+  const rest = subTokens.slice(1);
+  if (cmdName === "find" && rest.some((t) => FIND_WRITE_FLAGS.test(t))) return false;
+  if (cmdName === "sort" && rest.some((t) => t === "-o" || t.startsWith("--output") || /^-[a-zA-Z]*o/.test(t))) return false;
+  if (cmdName === "uniq") {
+    const nonFlags = rest.filter((t) => !t.startsWith("-"));
+    if (nonFlags.length > 1) return false;
+  }
+  if (cmdName === "date" && rest.some((t) => t === "-s" || t.startsWith("--set"))) return false;
+  return true;
+}
+
+function hasDangerousFlag(tokens) {
+  for (const raw of tokens) {
+    const t = raw.replace(/^['"]|['"]$/g, "");
+    if (t === "--pre" || t.startsWith("--pre=")) return true;
+    if (t === "-exec" || t === "-execdir" || t === "--exec" || t.startsWith("--exec=")) return true;
+    if (t === "--settings" || t.startsWith("--settings=") || t === "--permission-mode" || t.startsWith("--permission-mode=")) return true;
+    if (t.includes(".codebuddy/settings")) return true;
+  }
+  return false;
+}
 
 function decideBash(cmd) {
   if (typeof cmd !== "string" || !cmd.trim()) return "deny";
-  if (REDIRECT.test(cmd)) return "deny";
-  if (/\$\(|`/.test(cmd)) return "deny"; // 命令替换里藏任何东西都不放行
-  // 按 shell 操作符拆成子命令，每条单独判定（与 codebuddy 复合命令规则一致）
-  const subs = cmd.split(/&&|\|\||;|\|/).map((s) => s.trim()).filter(Boolean);
-  if (subs.length === 0) return "deny";
+  if (cmd.includes("\0")) return "deny";
+  if (/>>?|<<<?|<\(|&>/.test(cmd)) return "deny";
+  if (/\$\(|`/.test(cmd)) return "deny";
+  if (FORBIDDEN_TOKENS.test(cmd)) return "deny";
+  // Reject background '&' as well as chain/pipe operators; reject empty segments (e.g. trailing '&&').
+  const rawParts = cmd.split(/&&|\|\||[;|&\n]/);
+  const subs = rawParts.map((s) => s.trim());
+  if (subs.length === 0 || subs.some((s) => !s)) return "deny";
   for (const sub of subs) {
-    const first = sub.split(/\s+/)[0]?.replace(/^.*\//, ""); // /bin/ls -> ls
-    if (!first || !SAFE_CMDS.has(first)) return "deny";
-    if (first === "git" && GIT_SUBCMDS_WRITE.test(sub.split(/\s+/)[1] === "-C" ? sub.split(/\s+/)[3] ?? "" : sub.split(/\s+/).slice(1).join(" "))) return "deny";
-    if (["node", "python3", "python", "bun"].includes(first) && /(-e|--eval|-c)\s/.test(sub)) return "deny"; // 内联代码可写文件
-    if (["sed"].includes(first) && /(^|\s)-i(\s|$)/.test(sub)) return "deny"; // sed -i 是写
-    if (["awk"].includes(first) && /system\(/.test(sub)) return "deny";
-    if (first === "find" && /(^|\s)(-delete|-exec|-execdir)(\s|$)/.test(sub)) return "deny";
-    if (DANGEROUS.test(sub)) return "deny";
+    const tokens = sub.split(/\s+/);
+    const firstToken = tokens[0] || "";
+    const first = firstToken.replace(/^.*\//, "");
+    if (!first) return "deny";
+    if (hasDangerousFlag(tokens)) return "deny";
+    if (first === "git") {
+      if (!allowedGit(tokens)) return "deny";
+    } else {
+      if (!SAFE_CMDS.has(first)) return "deny";
+      if (!allowedSimple(first, tokens)) return "deny";
+    }
   }
   return "allow";
 }
 
-const READ_TOOLS = new Set(["Read", "Grep", "Glob", "LS", "WebSearch", "TodoWrite", "TaskOutput", "NotebookRead"]);
-const WRITE_TOOLS = new Set(["Edit", "Write", "MultiEdit", "NotebookEdit"]);
+function reply(permissionDecision, reason) {
+  const out = { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision } };
+  if (reason) out.hookSpecificOutput.permissionDecisionReason = reason;
+  return out;
+}
 
 let input = "";
 process.stdin.on("data", (d) => (input += d));
 process.stdin.on("end", () => {
-  let decision = "deny";
   try {
     const p = JSON.parse(input);
     const tool = p.tool_name ?? p.toolName ?? "";
     const ti = p.tool_input ?? p.toolInput ?? {};
-    if (READ_TOOLS.has(tool)) decision = "allow";
-    else if (WRITE_TOOLS.has(tool)) decision = "deny";
-    else if (tool === "Bash") decision = decideBash(ti.command);
-    else if (tool === "WebFetch") decision = "allow"; // 只读网络抓取
-  } catch { /* 解析失败保守 deny */ }
-  process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: decision } }));
+    const READ_TOOLS = new Set(["Read", "Grep", "Glob", "LS", "NotebookRead", "WebSearch", "WebFetch"]);
+    const WRITE_TOOLS = new Set(["Edit", "Write", "MultiEdit", "NotebookEdit", "NotebookWrite"]);
+    if (READ_TOOLS.has(tool)) { process.stdout.write(JSON.stringify(reply("allow"))); return; }
+    if (WRITE_TOOLS.has(tool)) { process.stdout.write(JSON.stringify(reply("deny", "Write tool blocked by read-only policy"))); return; }
+    if (tool === "Bash") {
+      const d = decideBash(ti.command);
+      process.stdout.write(JSON.stringify(reply(d, d === "allow" ? undefined : "Blocked by read-only Bash policy")));
+      return;
+    }
+    process.stdout.write(JSON.stringify(reply("deny", "Tool not in read-only policy")));
+  } catch {
+    process.stdout.write(JSON.stringify(reply("deny", "Invalid hook input")));
+  }
 });

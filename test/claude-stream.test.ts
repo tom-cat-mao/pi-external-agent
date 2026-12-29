@@ -92,7 +92,9 @@ test("claude adapter argv/sessionPolicy/degraded alignment and codebuddy isolati
 		const cb = ADAPTERS.codebuddy.buildDispatch({ task: "x", cwd: "/tmp", mode });
 		assert.equal(cb.argv.includes("--verbose"), false, `codebuddy ${mode} has no --verbose`);
 	}
-	assert.equal(ADAPTERS.codebuddy.sessionPolicy, undefined);
+	assert.ok(ADAPTERS.codebuddy.sessionPolicy);
+	assert.notEqual(ADAPTERS.codebuddy.sessionPolicy, ADAPTERS.claude.sessionPolicy);
+	assert.match(ADAPTERS.codebuddy.sessionPolicy!("readonly"), /Bash hook/);
 	const policy = ADAPTERS.claude.sessionPolicy;
 	assert.ok(policy);
 	assert.match(policy("readonly"), /dontAsk/);
