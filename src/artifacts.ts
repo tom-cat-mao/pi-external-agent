@@ -14,7 +14,7 @@
  * created 0600 inside a 0700 directory with O_EXCL|O_NOFOLLOW, so a symlink
  * planted at the target path fails the write instead of redirecting it.
  *
- * Why: .agents/notes/planned/2026-09-19-sol-pi-inspired-overhaul.md (contract 1).
+ * Why: .agents/notes/implemented/2026-09-19-sol-pi-inspired-overhaul.md (contract 1).
  */
 
 import { chmod, constants, mkdir, open, readFile } from "node:fs/promises";

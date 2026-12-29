@@ -23,7 +23,7 @@ Releases push a `vX.Y.Z` tag to publish the prebuilt `pi-package` branch, `pi-vX
 | Tool | Purpose |
 |---|---|
 | `external_agent_start` | Dispatch a task in the background, returns a taskId immediately |
-| `external_agent_status` | Inspect progress, recent events, and the full answer |
+| `external_agent_status` | Inspect progress/events, recall paged answers via offset, or fleet summary without taskId |
 | `external_agent_wait` | Block in-turn until tasks settle, when the result is needed now |
 | `external_agent_compare` | Send one task to several agents in one blocking call, collect the answers side by side |
 | `external_agent_stop` | Cancel a task (protocol cancel, then SIGTERM/SIGKILL) |

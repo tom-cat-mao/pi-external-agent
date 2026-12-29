@@ -14,7 +14,7 @@ Configure phase between `session/new` and first `session/prompt`: `session/set_m
 | `write` | `auto` | plan off, `auto` | `auto-mode-approve` approves calls and skips user `ask` rules; AskUserQuestion denied by policy; `deny` rules bind; managed `ask` prompts allowed by driver |
 | `yolo` | `yolo` | plan off, `yolo` | Dangerous Bash, sensitive files, `.git` paths and `ask` rules ask and driver approves once; AskUserQuestion answered with first option |
 
-In `plan`, authorization hooks run before policy chain: plan guard and ExitPlanMode review beat allow rules. `bash-read-only` and `DEFAULT_APPROVE_TOOLS` (`Agent`/`AgentSwarm` included) run unasked; non-read-only Bash, sensitive/git paths and `ask` rules ask (`reject` option offered). Driver `reject` picks `reject_once`/`reject_always` or `cancelled` only if none exists — rejecting never cancels the whole Kimi turn. ExitPlanMode driver picks `plan_revise` (`kind:reject_once`), keeping plan active. Driver `allow` picks first `allow*` kind (`allow_once`/`q0_opt_0`), never `allow_always`.
+In `plan`, authorization hooks run before policy chain: plan guard and ExitPlanMode review beat allow rules. `bash-read-only` and `DEFAULT_APPROVE_TOOLS` (`Agent`/`AgentSwarm` included) run unasked; non-read-only Bash, sensitive/git paths and `ask` rules ask (`reject` option offered). Driver `reject` picks optionId `reject`, then `reject_once`/`reject_always` or `reject*` kind excluding optionId `reject_and_exit_plan`, else `cancelled`. Driver `allow` prefers kind `allow_once`, then optionId `allow`, then other `allow*` kinds (including `allow_always`).
 
 ## Steering (`_session/steering`)
 
@@ -36,7 +36,7 @@ Original `session/prompt` stays open across initial and steered continuation tur
 
 ## Auth hint
 
-Logged-out `session/new` and auth failures reject `-32000` (`authRequired`) with message `Authentication required` (or with `: <detail>`). `kimiLoginHint` matches `authenticat` and appends `kimi login` guidance.
+Logged-out `session/new` and auth failures reject `-32000` (`authRequired`) with message `Authentication required` (or with `: <detail>`). `kimiLoginHint` matches login/sign-in/logged-out/auth/credential/API-key text and appends `kimi login` guidance.
 
 ## Live verification
 

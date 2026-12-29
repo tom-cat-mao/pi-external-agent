@@ -1,15 +1,13 @@
 /**
  * ACP over stdio (codebuddy, dsh, kimi).
  *
- * Vendor-advertised `_meta.*.sessionSteer.method` is read when present.
- * codebuddy steers via its `session/steer` RPC with `contentBlocks`. dsh spells
- * the same entry point as a profile (`--profile acp`, verified 0.2.1-rc.2)
- * followed by `--patch` and its
- * permission overlay; ACP allows one prompt in flight, so dsh is follow-up-only.
- * kimi spells it as a subcommand (`kimi acp`,
- * verified against kimi-code 2.0.2): four modes (default/plan/auto/yolo), a
- * non-idempotent session/set_mode, a thinking config option whose vocabulary
- * session/new advertises, and no steer at all.
+ * Steering RPC comes from `AcpDialect` hooks when configured: codebuddy steers
+ * via `session/steer` with `contentBlocks`, kimi via `_session/steering` when
+ * initialize `_meta.steering.supported` is true, and dsh is follow-up-only.
+ * dsh runs `--profile acp` (verified 0.4.0-rc.1) with `--patch` permission
+ * overlay and one prompt in flight; kimi runs `kimi acp` (verified 2.11.1) with
+ * plan/auto/yolo modes set in configureSession and session-scoped effort/model
+ * config options validated against advertised configOptions.
  *
  * The start path is spawn → initialize → session/new → configureSession phase
  * → first prompt. The configure phase is the one place that settles the

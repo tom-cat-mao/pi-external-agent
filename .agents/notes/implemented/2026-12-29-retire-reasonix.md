@@ -8,6 +8,8 @@ Reasonix upstream archived the repository and stopped maintaining the harness, a
 
 Remove `reasonix` from `AgentId`, `ADAPTERS`, `SESSION_DRIVERS`, one-shot effort mapping helpers, tool enum values, tests, READMEs, the `external-agent` skill and present-tense docs. Keep `driver-rejected-prompts` in `READ_ONLY_ENFORCEMENTS` for deserialization compatibility with receipts recorded earlier in a session, with generic display text. Leave historical decision notes under `.agents/notes/` unchanged as point-in-time records. Do not bump `package.json` version in this feature change; releases use their own version PR.
 
+Supersedes the keep-supported decision of [2026-09-21-reasonix-readonly-version-boundary.md](2026-09-21-reasonix-readonly-version-boundary.md) (its refusal to ship a fix now and its plan to capability-negotiate `tool_approval` on upgrade past 1.38.7) and the reasonix-specific `driver-rejected-prompts (confines only ≤1.38.7; fail-open from 1.38.8)` receipt text of [2026-09-21-receipt-label-truth-pass.md](2026-09-21-receipt-label-truth-pass.md), while retaining that enum value itself for legacy receipt deserialization and display compatibility. Both older notes' root-cause finding — `reasonix acp` pins no tier and fails open from 1.38.8 — is what forced this retirement rather than being contradicted by it.
+
 ## Alternatives considered
 
 1. Keep `reasonix` and capability-negotiate `tool_approval` from ACP `configOptions`.
