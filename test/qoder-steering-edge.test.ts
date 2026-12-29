@@ -226,12 +226,19 @@ test("qoder edge: an inbound control_request with a non-string request_id is ans
 	});
 	try {
 		await waitFor(() => harness.turns.length === 1, "turn to settle");
+		// Mock sends result in the same burst as the permission request; its log of our
+		// reply lands asynchronously after our turn settles on a loaded machine.
+		await waitFor(
+			() => harness.logs().some((entry) => entry.kind === "control_response" && entry.response?.request_id === 42),
+			"control_response for numeric id 42 written to log",
+		);
 		const answers = harness.logs().filter((entry) => entry.kind === "control_response");
 		assert.equal(
 			answers.length,
 			1,
 			"a non-string request_id is echoed back so the CLI is never left blocked on a reply it will never receive",
 		);
+		assert.equal(answers[0]?.response?.request_id, 42);
 	} finally {
 		harness.driver.kill();
 	}
@@ -421,6 +428,10 @@ test("qoder edge: unknown inbound control request is answered with an error, nev
 	});
 	try {
 		await waitFor(() => harness.turns.length === 1, "turn to settle");
+		await waitFor(
+			() => harness.logs().some((entry) => entry.kind === "control_response" && entry.response?.request_id === "k1"),
+			"control_response k1 written to log",
+		);
 		const answer = harness.logs().find((entry) => entry.kind === "control_response" && entry.response?.request_id === "k1");
 		assert.equal(answer?.response?.subtype, "error");
 		assert.equal(typeof answer?.response?.error, "string");
@@ -436,6 +447,10 @@ test("qoder edge: failed permission request is denied with a message in readonly
 	});
 	try {
 		await waitFor(() => readonly.turns.length === 1, "readonly turn");
+		await waitFor(
+			() => readonly.logs().some((entry) => entry.kind === "control_response" && entry.response?.request_id === "p1"),
+			"control_response p1 written to log",
+		);
 		const answer = readonly.logs().find((entry) => entry.kind === "control_response" && entry.response?.request_id === "p1");
 		assert.equal(answer?.response?.response?.behavior, "deny");
 		assert.equal(typeof answer?.response?.response?.message, "string");
@@ -450,6 +465,10 @@ test("qoder edge: failed permission request is denied with a message in readonly
 	});
 	try {
 		await waitFor(() => yolo.turns.length === 1, "yolo turn");
+		await waitFor(
+			() => yolo.logs().some((entry) => entry.kind === "control_response" && entry.response?.request_id === "p2"),
+			"control_response p2 written to log",
+		);
 		const answer = yolo.logs().find((entry) => entry.kind === "control_response" && entry.response?.request_id === "p2");
 		assert.equal(answer?.response?.response?.behavior, "allow");
 	} finally {

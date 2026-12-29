@@ -487,6 +487,11 @@ test("qoder 1.2.7 unstarted steers are cancelled via cancel_async_message at tur
 
 		await waitFor(() => harness.turns.length === 1, "turn 1 settled");
 		assert.deepEqual(harness.turns, [{ status: "done" }]);
+		// Driver writes cancel_async_message before onTurnEnd; child logs it when it reads stdin.
+		await waitFor(
+			() => harness.logs().filter((entry) => entry.kind === "cancel-async").length === 1,
+			"cancel_async_message received by mock child",
+		);
 
 		const steerLogs = harness.logs().filter((entry) => entry.kind === "steer");
 		assert.equal(steerLogs.length, 2);
