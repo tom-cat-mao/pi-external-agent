@@ -23,7 +23,7 @@ Switch channels (`@v0.11.0`/`@main` → `@pi-v0.13.0`) via `pi remove <old-sourc
 
 ## Cutting a release
 
-1. PR to `main`: bump `package.json` `version` and `package-lock.json` root versions, update README `@pi-v<old>` examples to `@pi-v<new>`, commit `release: vX.Y.Z`, merge.
+1. PR to `main`: bump `package.json` `version` and `package-lock.json` root versions, update both READMEs' `@pi-v<old>` examples to `@pi-v<new>`, commit `release: vX.Y.Z`, merge.
 2. `git tag vX.Y.Z && git push origin vX.Y.Z` on that commit, or run `release.yml` `workflow_dispatch` with input `tag` for an existing tag (publish/backfill).
 3. Local checks: `npm run build:pi-package` then `npm run smoke:pi-package -- --dir dist-pi-package`. Output `dist-pi-package/` is gitignored (`rm -rf dist-pi-package` cleans; script allows only top-level `dist*` repo dirs or temp dirs outside).
 
@@ -39,11 +39,11 @@ Switch channels (`@v0.11.0`/`@main` → `@pi-v0.13.0`) via `pi remove <old-sourc
 
 1. `actions/checkout@v7` (`fetch-depth: 0`, `ref` = input `tag`/`github.ref`), `actions/setup-node@v7` (Node 22, npm cache), `npm ci`.
 2. Validate `vX.Y.Z` format, `TAG === v${package.json.version}`, tag commit; output `tag`, `version`, `install_tag`.
-3. Run `npm run typecheck` and full `npm test` (bundle unit tests + real-pi offline smoke).
+3. Run `npm run typecheck` and full `node --test "test/**/*.test.ts"` (bundle unit tests + real-pi offline smoke).
 4. `scripts/build-pi-package-release.mjs` builds `dist-pi-package/` (committed on `pi-package`): esbuild single-file ESM `dist/index.js` externalizing host peers (`@earendil-works/pi-coding-agent`, `@earendil-works/pi-ai`, `@earendil-works/pi-tui`, `typebox` stay `"*"` peerDependencies supplied by pi's loader, never bundled).
 5. Pre-push smoke (`scripts/smoke-pi-package-release.mjs --dir dist-pi-package`): structure; bundle load with stubbed host imports (tools, commands, `resources_discover` SKILL.md and builtin template paths); local git checkout, offline `npm install --omit=dev --legacy-peer-deps`, rolling/pinned check; real pi (devDep `@earendil-works/pi-coding-agent` run via `node dist/bundle/cli.js`, not global `pi`) with temp `PI_CODING_AGENT_DIR` running install, `pi list`, RPC `get_commands` and `prompt` of `/external_agent_stats`, `/external_agent_fleet` with no LLM/API key (asserts `notify`, zero `agent_start`); cleans up.
-6. Publish in temp git dir (`gh auth setup-git` with `GITHUB_TOKEN`): commit staged tree atop `origin/pi-package` (or orphan root) only when changed; push `HEAD:refs/heads/pi-package` fast-forward only. Existing remote `pi-v<version>` must match tree (else fail early); otherwise push annotated tag after branch. Verify remote tip SHA.
-7. `npm pack --pack-destination` to external temp dir: `pi-external-agent-<version>.tgz` + `.sha256`.
+6. `npm pack --pack-destination` to external temp dir: `pi-external-agent-<version>.tgz` + `.sha256`.
+7. Publish in temp git dir (`gh auth setup-git` with `GITHUB_TOKEN`): commit staged tree atop `origin/pi-package` (or orphan root) only when changed; push `HEAD:refs/heads/pi-package` fast-forward only. Existing remote `pi-v<version>` must match tree (else fail early); otherwise push annotated tag after branch. Verify remote tip SHA.
 8. Ensure Release `v<version>` via `gh release create "$TAG" --generate-notes --verify-tag` (`--latest` on `push` only), append install block if `<!-- pi-package-install -->` absent, upload `.tgz`/`.sha256` (`--clobber`), write `GITHUB_STEP_SUMMARY`.
 
 Re-runs (`gh run rerun`/`workflow_dispatch`) skip unchanged branch commits, accept matching tags, reuse Releases and `--clobber` assets; different content under an existing tag fails — bump version.

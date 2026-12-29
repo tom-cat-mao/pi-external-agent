@@ -28,7 +28,7 @@ symlink occupies its reserved name.
 
 An offline `dsh --profile <profile> --patch <overlay> --dump-config` probe checks
 the composed permission row, its three presets, the `defaultPreset` env
-expression, and the two env-hooked rows. The result is memoized per profile, overlay path and binary (skipped for a custom probe runner); the last `--patch` layer in a row's `patched by` list is the winning patch. For
+expression, and the two env-hooked rows. Successful probe results are memoized per profile, overlay path and binary (custom probe runners and unavailable probes re-probe next dispatch); the last `--patch` layer in a row's `patched by` list is the winning patch. For
 `readonly` and `write`, any finding refuses the dispatch: the extension will not
 claim a sandbox boundary it cannot prove. `yolo` warns and continues because it
 deliberately promises no confinement.

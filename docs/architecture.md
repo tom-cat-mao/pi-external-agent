@@ -6,24 +6,24 @@ Where each piece lives and how a dispatch flows.
 
 1. **Registration** — `src/hub/tools.ts` registers the seven tools, `src/index.ts` wires them in; three are always active, the rest arrive on the first dispatch that runs (see Prompt surface).
 2. **Validation** — `validateDispatch(agent, mode, cwd, effort, conflictCwd, piExtensions?)` refuses before spawning: modes outside adapter limits, effort outside its range, pi extension flags on non-pi or readonly, concurrent writes to one directory (isolate uses a fresh worktree).
-3. **Adapter dispatch** — `ADAPTERS[agent].buildDispatch(...)` in `src/adapters.ts` spells the argv, the prompt argument index, the effective policy, and whether model/effort overrides are forwarded.
+3. **Transport choice** — agents in `SESSION_DRIVERS` (all seven today) run `startPersistentTask` on their session driver; `buildDispatch` argv belongs to the one-shot path without a driver.
 4. **Spawn and task registry** — the hub spawns the CLI and records it under a taskId: state, cwd, mode, transport, event log, session handle, watchdog counters.
-5. **Monitoring** — stdout lines normalize via the adapter's `parseEvent` into message/reasoning/tool/usage/warning/error events, feeding status, notifications, and the final answer.
+5. **Monitoring** — drivers emit `AgentEvent`s from protocol frames (one-shot fallback parses stdout via `parseEvent`), feeding status, notifications and the answer.
 6. **Watchdog** — a shared scanner flags stalls to the model, at most three per streak: quiet (no event for the task's effective threshold, its cadence clamped to `watchdogMs`) or struggling (warnings/errors arrive while no progress event has for 5m). `external_agent_wait` skips tasks it watches, so the waiter claims the stall first.
-7. **Settle** — on process exit (one-shot) or turn end (persistent) the task settles, notifies, and lands in status or receipt; an aborted wait releases it for `session_start` re-delivery. Finalize runs four fail-open steps: archive long answers, run `verify` via `pi.exec`, collect worktree diff-stat, append compare board rows. Usage/cost lands in the meter (`/external_agent_stats`); [capabilities.md](capabilities.md) holds wait deadlines, stall handling and store/verify detail.
+7. **Settle** — on process exit (one-shot) or turn end (persistent) the task settles, notifies, and lands in status or receipt; an aborted wait releases it for `session_start` re-delivery. On a `done` settle finalize runs four fail-open steps: archive long answers, run `verify` via `pi.exec`, collect worktree diff-stat, append board rows. Usage/cost lands in the meter (`/external_agent_stats`); [capabilities.md](capabilities.md) holds wait, stall and store/verify detail.
 
 ## Prompt surface
 
-Tool text is paid in three layers: the always-active tools' fixed surface (hard-budgeted at 3,500 chars), the `external-agent` skill body read on demand, and runtime refusals naming what the CLI will not do. The session-only four are parked at `session_start`, activated by the first dispatch that runs. Details: [prompt-surface.md](prompt-surface.md).
+Tool text has three layers: the always-active fixed surface (hard-budgeted at 3,500 chars), the `external-agent` skill read on demand, and runtime refusals naming unsupported CLI behavior. The session-only four are parked at `session_start`, activated by the first dispatch that runs. Details: [prompt-surface.md](prompt-surface.md).
 
 ## Receipts
 
-Every dispatch returns a receipt: the exact argv, the effective policy, the transport, the watchdog setting, and the model/effort forwarding notes. A persistent session's receipt starts empty, backfilled by the driver once it builds the startup command. Unsupported overrides are reported, not forwarded; a refusal names its reason. The receipt is the honest-reporting contract: what the CLI was asked to do.
+Every dispatch returns a receipt: the exact argv, the effective policy, the transport, the watchdog setting, and the model/effort forwarding notes. A persistent receipt's `argv` starts empty and fills with `driver.argv` once `driver.start` resolves. Unsupported overrides are reported, not forwarded; a refusal names its reason. The receipt is the honest-reporting contract: what the CLI was asked to do.
 
 ## Transports
 
 - **One-shot** (`src/adapters.ts`) — a headless process per task; process exit is completion, defined by `buildDispatch` plus `parseEvent`.
-- **Persistent** (`src/drivers/`) — a long-lived stdio session settling at turn end, keeping context for follow-ups. Drivers: pi rpc (`PiRpcDriver`), codex app-server (`CodexAppServerDriver`), ACP (`AcpDriver`: codebuddy, dsh, kimi), stream-json (`ClaudeStreamJsonDriver`, `QoderStreamJsonDriver`). `SESSION_DRIVERS` selects one; adapter `session` flags plus runtime `driver.steerUnavailableReason` gate steer/follow-up (else one-shot runs).
+- **Persistent** (`src/drivers/`) — a long-lived stdio session settling at turn end, keeping context for follow-ups. Drivers: pi rpc (`PiRpcDriver`), codex app-server (`CodexAppServerDriver`), ACP (`AcpDriver`: codebuddy, dsh, kimi), stream-json (`ClaudeStreamJsonDriver`, `QoderStreamJsonDriver`). `SESSION_DRIVERS` selects one; adapter `session` flags plus runtime `driver.steerUnavailableReason` gate steer/follow-up (unsupported calls refuse). JSON-RPC requests with a method route by shape for numeric or string `id`, and string `error.data` appears in rejections.
 
 ## Tool map
 

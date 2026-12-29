@@ -6,6 +6,8 @@ Child `pi` runs always received `--no-extensions`, preventing them from using ex
 
 ## Decision
 
+Supersedes the parenthetical assumption "`--no-extensions` already disables extensions" (and with it the idea that `extension_ui_request` frames are unreachable in practice) in [2026-12-28-fleet-observability-and-pi-1-12.md](2026-12-28-fleet-observability-and-pi-1-12.md): `--no-extensions` is now the default rather than unconditional once `noExtensions: false` or explicit `-e` entries load extensions. Retains and makes load-bearing that note's driver behavior — dialog `extension_ui_request` methods still receive an immediate `{ type: "extension_ui_response", id, cancelled: true }` reply so a child extension dialog can never block the session.
+
 Keep `--no-extensions` as the default on both `PiRpcDriver` and one-shot `piAdapter.buildDispatch`. Add pi-only `external_agent_start` options `noExtensions?: boolean` and `extensions?: string[]`. `noExtensions: false` omits `--no-extensions`; each `extensions` entry adds `-e <entry>` (pi loads explicit `-e` entries even alongside `--no-extensions`). Both pass through `DispatchExtras` into `SessionStartInput`/`BuildArgsInput` and receipts. `validateDispatch` refuses them on non-pi agents, on empty/NUL `extensions` entries, and in `readonly` where the tool allowlist would hide extension tools.
 
 ## Alternatives considered

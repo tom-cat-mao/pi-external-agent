@@ -1,93 +1,102 @@
 # Capabilities: archive, verify, templates, meter
 
-Opt-in mechanics around a dispatch; the coordinator's reference for using them.
+Opt-in mechanics around a dispatch; the coordinator's reference.
 
 ## Answer archive
 
-Answers >4000 chars — or any carrying both `## Summary` and
-`## Details` — are written to `<session-dir>/external-agent/answers/` at settle
-(per-turn files, sha256 recorded); others stay inline. What enters conversation:
-handle line plus Summary (or head/tail excerpt otherwise):
+Answers >4000 chars or carrying both `## Summary` and `## Details` are written
+to `<session-dir>/external-agent/answers/` on `done` settle (per-turn files, sha256
+recorded); others stay inline. Inline text: handle plus Summary (else head/tail excerpt):
 
 ```
 [answer archived: ans_<id> | N bytes | M lines | sha256:xxxxxxxx |
  recall: external_agent_status({taskId, offset})]
 ```
 
-Recall pages through `external_agent_status({taskId, offset})` — byte offset, one
-page ≤16KB/400 lines, `next_offset`/`eof` in the header. Archiving fails open: a
-write error keeps the answer inline and marks `archive unavailable` in status.
-
-Persistent sessions archive each turn separately; recall pages the latest.
+Recall pages `external_agent_status({taskId, offset})` — byte offset, ≤15,872
+bytes/398 lines per page, `next_offset`/`eof` in header. Fail-open: write errors
+keep answers inline and note `archive unavailable` in status. Persistent
+sessions archive each turn; recall pages the latest.
 
 ## verify
 
-`external_agent_start` / `external_agent_compare` accept
-`verify: {command, timeoutSeconds?}`. After settle to done, the hub runs the
-command via `pi.exec` in the task cwd and reports exit code plus a truncated
-output tail wherever the task is reported. The result is never interpreted; a
-non-zero exit means what the caller decides. No rollback.
-
-With no caller command, a worker-declared one from `verify-report`'s `## Suggested
-verify command` section is used — never for readonly tasks (a read-only worker
-must not gain execution through its answer text); those report `skipped` with the
-reason.
+`verify: {command, timeoutSeconds?}` (start/compare) runs via `pi.exec` in task
+cwd on `done` settle, reporting exit code and `outputTail` (≤1,500 leading chars
+plus cut notice; `timeoutSeconds` default 120, uncapped).
+Mechanical; no rollback. Without a caller command, `verify-report`'s
+`## Suggested verify command` is used — skipped with reason for readonly tasks
+or when `pi.exec` is unavailable.
 
 ## Templates
 
-`template: "<name>"` wraps task text before dispatch. Resolution order:
+`template: "<name>"` wraps task text. First hit wins:
 `.pi/external-agent/templates/<name>.md` (project) →
-`~/.pi/agent/external-agent/templates/<name>.md` (user) → builtin. A template is
-Markdown with frontmatter (`name`, `version`, `description`) and one
-`{{TASK}}` placeholder; text after it is the output contract workers read last. Unknown names refuse with searched paths.
+`~/.pi/agent/external-agent/templates/<name>.md` (user) → builtin. Markdown with
+frontmatter (`name`, `version`, `description`) and one `{{TASK}}`; text after it
+is the final contract. Unknown names refuse with searched paths.
 
-Builtins:
-
-- `evidence-research` — readonly research; Summary + Details with `path:line` anchors.
-- `verify-report` — write tasks; change list + suggested verify command.
-- `review-report` — reviews; verdict + per-item checklist with evidence locations.
-- `relay-envelope` — worker-to-worker message format; follow_up with `fromTaskId` relays through it.
-- `board-entry` — evidence-board row format; compare builds its rows inline from
-  these fields, never loading the template.
+Builtins: `evidence-research` (Summary + anchored Details), `verify-report`
+(changes + verify command), `review-report` (verdict + checklist),
+`relay-envelope` (relay wrapper, loaded against target cwd), `board-entry` (row
+format; never auto-loaded).
 
 ## Isolate
 
-`isolate: true` (start/compare) runs the worker in a fresh git worktree
-`<repo>/.external-agent/worktrees/<taskId>` on branch `ea-<taskId>`; a non-git cwd
-is refused. The hub never merges or deletes retained worktrees; one exception:
-cleanup of what a failed `git worktree add` just created (`git worktree remove
---force`). Status and the settle notice carry path, branch and diff-stat. A
-neutral `retained worktrees:` line lists what remains (folded past five).
-Merging or removing is the owner's call.
+`isolate: true` (start/compare) runs in `<git-root>/.external-agent/worktrees/<taskId>`
+on branch `ea-<taskId>`; non-git cwd refuses. Never merged or deleted except
+cleaning a failed `git worktree add` (`--force`). Status and settle notice carry
+path and branch; status adds diff-stat. `retained worktrees:` lists remainders
+(>5: 3 plus `+N more`).
 
 ## Board
 
-compare appends one JSONL row per settled slot (`claim`, `anchors`, `answerRef`,
-`status: "unverified"`) to the board file — explicit `board` path, else
-`<session-dir>/external-agent/board.jsonl`, `""` disables. The report ends with a
-digest line; write failures are reported, never fatal.
+compare appends one JSONL row per settled `done` slot with an answer (`claim`,
+`anchors`, `answerRef`, `answerSha256`, `status: "unverified"`, etc.) to `board`
+(resolved against call cwd), default `<session-dir>/external-agent/board.jsonl`
+(only with a session dir); `""` disables. Report adds a `board:` digest line; write
+errors are non-fatal and reported.
 
 ## Relay
 
-`external_agent_follow_up` with `fromTaskId` injects a settled task's answer (or an
-archived page via `offset`/`length`) into another live session, wrapped in the
-relay-envelope template. Delivery is layered:
-steer for a running task, follow-up for a settled-alive session, refusal
-otherwise — a relay never silently becomes a new task. Chains cap at 2 hops; the
-receipt carries bytes, a sha256 prefix and a 500-char excerpt. `external_agent_status`
-counts relays received.
+`external_agent_follow_up` with `fromTaskId` wraps an answer window in
+`relay-envelope`; `message` is ignored (receipt notes it). Never spawns a task.
+
+- Source: `running` or `stopped` refused; `done` or `failed` allowed; self refused.
+  `offset` default 0; `length` default 4000, clamped 1–16000 bytes. Latest archive
+  (recall line cap applies) or inline text sliced on character boundaries; empty
+  excerpt refuses. `purpose`: `reproduce`|`combine`|`challenge` (default `combine`).
+- Target: persistent session supporting the channel. `running` target → `steer`
+  (refused if unsupported, unavailable or unaccepted); non-running → `followUp`
+  as a new turn in an alive session (reclaimed refuses).
+- Hops: refused when `source.relayDepth >= 2`; target hop =
+  `max(target.relayDepth,source.relayDepth+1)` — fresh chains cap at 2.
+- Receipt: excerpt bytes, 8-hex `sha256` prefix, `via`, hop, first 500 chars of
+  excerpt. `relays received: N` appears in `external_agent_status({taskId})`
+  detail reports for persistent targets.
 
 ## Meter
 
-Usage and cost self-reported by target CLIs accumulate per task and lifetime;
-`/external_agent_stats` dumps the counters. Numbers are as reported by the target
-CLI, never billing; cost exists only where the CLI prints it.
+Meter sums event-carried `usage`/`costUsd` samples per task and lifetime, unpriced.
+On persistent sessions: `pi` reports usage tokens and `costUsd` (`cost.total`>0);
+`claude` usage tokens plus non-zero `total_cost_usd` as positive per-turn deltas;
+`qoder` usage tokens only when non-zero counts are exposed, never cost on 1.2.7
+(`total_cost_usd`=0). `codex` and ACP (`kimi`,`codebuddy`,`dsh`) emit context/text
+signals without meter fields, adding no samples. `/external_agent_stats` notifies
+headed `external-agent stats (as reported by the target CLIs; not billing):`.
 
 ## Evidence rule
 
-Terminal consumption (read and move on): trust the summary, no checks.
-Propagation (relay, board, acceptance): Details must carry anchors; the hub
-extracts them into relay envelopes and board rows, so checking them is the
-caller's or a verifier's job. Free mechanical facts — git pre/post diff
-stat, exit codes, CLI-reported usage — are always captured when available. Wait
-reports carry an "event summary" line (per-kind counts, then the last event excerpt), and return early once every watched task has stalled: *quiet* (no event for its effective threshold — cadence clamped to 3m…`watchdog`) or *struggling* (5m with no message/reasoning/tool event while warnings/errors flow). `watchdog: 0` disables both.
+Terminal consumption: trust summary. Propagation (relay, board, acceptance):
+Details need anchors; hub extracts ≤12 `path:line` anchors into envelopes/board
+rows, never verifies them — verification is caller/verifier's job. Git diff-stat,
+exit codes and CLI usage are captured mechanically.
+
+## Wait and watchdog
+
+`external_agent_wait` (`timeout` default 600s, clamped 5–3600s; `mode` `"all"`
+default, `"any"`) exits on settle, timeout, or once every *running* watched task
+(even for `"any"`) is stalled and notice-due; reports `events during wait:` counts
+plus last event. Stall (shared by wait and 30s scan): *quiet* (`watchdog` default
+15m, or ≥5 gaps: 8× median meaningful gap clamped 3m…`watchdog`) or *struggling*
+(5m without message/reasoning/tool while noise events arrive). Notices cap at 3
+per streak; `notify: "off"` blocks pushes only; `watchdog: 0` disables both.

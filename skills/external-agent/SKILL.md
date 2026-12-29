@@ -107,26 +107,43 @@ Both need the agent's persistent session; all seven agents have one.
 
 ## Relay
 
-`external_agent_follow_up` with `fromTaskId` injects another task's settled answer
-into a live session, wrapped in the `relay-envelope` template: `offset` picks the
-start byte, `length` the excerpt bytes (default 4000, max 16000), and `purpose`
-(`reproduce` | `combine` | `challenge`) states the intent. Delivery is steer for a
-running task, follow-up for a settled-alive session, refusal otherwise; chains cap
-at two hops.
+`external_agent_follow_up` with `fromTaskId` wraps a window of another task's
+answer in `relay-envelope` (resolved against the target's cwd) and delivers it to
+an existing session — it never spawns a new task, and `message` is ignored (the
+receipt notes this). `purpose` is `reproduce` | `combine` | `challenge` (default
+`combine`); `offset` defaults to byte 0 and `length` to 4000 bytes (clamped
+1–16000).
+
+- Source: `running` or `stopped` refuses; `done` or `failed` works if the excerpt
+  at `offset` is non-empty (archived sources also obey the recall line cap).
+  Self-relay refuses.
+- Target: must be a persistent session supporting the delivery channel. A
+  `running` target gets `steer` (refused if steering is unsupported, unavailable
+  or rejected); any non-running target gets `followUp` as a new turn in its same
+  session, refused if the session was reclaimed.
+- Hops: refused when `source.relayDepth >= 2` (fresh tasks start at 0); target hop
+  becomes `max(target.relayDepth, source.relayDepth + 1)`, so chains from fresh
+  tasks cap at 2 hops.
 
 ## verify, isolate, notify, watchdog
 
-- `verify: {command, timeoutSeconds?}` runs the command after settle to done and
-  reports its exit code plus an output tail — a mechanical check, no verdict.
+- `verify: {command, timeoutSeconds?}` runs the command via `pi.exec` after settle
+  to done (`timeoutSeconds` default 120s, uncapped by the hub) and reports its exit
+  code plus `outputTail` (first ≤1,500 chars of output, not the end) — a mechanical check, no verdict. A
+  `verify-report` worker's suggested command is the fallback, skipped on readonly.
 - `isolate: true` runs the worker in a fresh git worktree
-  `<repo>/.external-agent/worktrees/<taskId>` on branch `ea-<taskId>`; a non-git cwd
-  is refused, and the hub never merges or deletes it.
+  `<git-root>/.external-agent/worktrees/<taskId>` on branch `ea-<taskId>`; a non-git cwd
+  is refused, and the hub never merges or deletes retained worktrees (only cleans
+  up a failed `git worktree add`).
 - `notify` — `steer` (default) interrupts at the end of the current tool batch,
   `followUp` when you are idle, `nextTurn` on the user's next message, `off` never
   (poll `external_agent_status`).
-- `watchdog` — minutes of no activity before a stall notice (default 15; `0`
-  disables). `notify: "off"` suppresses delivery only; the wait tool still returns
-  early on a stall.
+- `watchdog` — minutes of quiet before a stall notice (default 15; `0` disables
+  both quiet and struggling detection). Quiet adapts to 8× the median meaningful
+  gap (3m floor, `watchdog` ceiling) once 5 gaps are measured; *struggling* is 5m
+  without message/reasoning/tool while noise events arrive. Notices cap at 3 per
+  streak. `notify: "off"` suppresses push delivery only; `external_agent_wait`
+  still returns early once every running watched task is stalled.
 
 Runtime details — supported levels, refusal reasons, live receipts — also surface via
 dispatch refusal messages and `external_agent_status`.

@@ -6,6 +6,8 @@ Pi auto-retries failed assistant attempts (`stopReason:"error"`) and can still s
 
 ## Decision
 
+Refines two clauses of [2026-12-28-fleet-observability-and-pi-1-12.md](2026-12-28-fleet-observability-and-pi-1-12.md): its "last assistant `stopReason === \"error\"` maps to `failed`" persistent mapping (now suppressed for retryable attempts and `auto_retry_end` failures until `agent_settled`, with one error emitted only on terminal failure) and its unconditional `piAdapter.parseEvent` error emission on `stopReason === "error"` (superseded on the one-shot path by stateful `createPiEventParser()`). Retains from that note `agent_settled`-only settling (never `agent_end` + grace timer, which cuts off `willRetry` compaction recovery), `lastStopReason` reset on turn start, and the pure stateless `parseEvent` shape. Its effort-clamp warning is new here (Dec 28 made no `--thinking` forwarding claim beyond passing the flag).
+
 Add optional `Adapter.createEventParser()` and a `createPiEventParser()` stateful factory used per child on the one-shot path. Keep stateless `parseEvent` pure for compatibility. `PiRpcDriver` suppresses per-attempt `message_end` errors and `auto_retry_end` failures, emitting one `kind:"error"` before settling `failed` at `agent_settled` (or none when recovered). `cancel()` sends `clear_queue` (5s cap, best effort) before `abort`. On start, driver compares `input.effort` with `get_state` `data.thinkingLevel` and emits a warning naming both levels when pi clamps. Update `effortSessionNote` and one-shot effort note to state clamping behavior.
 
 ## Alternatives considered

@@ -17,7 +17,7 @@ On 1.2.6/1.2.7 headless stream-json the CLI rejects the `initialize` control req
 
 ## Turn and result records
 
-`result` settles one turn. Accepted terminals: `subtype:"success"` with string `result` or `is_error:true`; error subtypes `error_during_execution`, `error_max_turns`, `error_max_budget_usd`, `error_max_structured_output_retries`; or any `is_error:true` with subtype. Missing/non-string `subtype` is ignored. `failed` requires `is_error:true`, an error subtype or parser `error` event (plain `subtype:"success"` is not failed just from fallback text).
+`result` settles one turn. Accepted terminals: `subtype:"success"` with string `result` or `is_error:true`; error subtypes `error_during_execution`, `error_max_turns`, `error_max_budget_usd`, `error_max_structured_output_retries`; or any `is_error:true` with subtype. Missing, empty or non-string `subtype` is ignored. `failed` requires `is_error:true`, an error subtype or parser `error` event (plain `subtype:"success"` is not failed just from fallback text).
 
 Failure payloads carry `errors: string[]` without `result`; `parseQoderStreamLine` joins `errors` first, then `result`, `error_message`, `terminal_reason` or subtype. Shared Claude helpers are untouched.
 
@@ -29,7 +29,7 @@ Failure payloads carry `errors: string[]` without `result`; `parseQoderStreamLin
 
 `steer` sends one user message with `priority:"next"` and `shouldQuery:false` (never `"now"`, never interrupts). Verified 1.2.7 headless input pump reads `priority` (`next` default) and **drops `shouldQuery`**: step-boundary drains (`priority<=next`) inject prompt commands into the active AgentLoop and mark them consumed, so pump does not re-run them.
 
-Receipt says queued/sent for next step boundary, never confirmed applied. Because `shouldQuery` is dropped, a steer arriving after the last drain would otherwise run as a new turn. Driver tracks steer `uuid`s until `command_lifecycle` `state:"started"` (injected), sends `cancel_async_message` (`message_uuid`) best-effort for still-unstarted steers at turn settle and before next `followUp`, and never claims applied delivery.
+Receipt says queued/sent for next step boundary, never confirmed applied. Because `shouldQuery` is dropped, a steer arriving after the last drain would otherwise run as a new turn. Driver tracks steer `uuid`s, marks them started on `command_lifecycle` `state:"started"` (injected) and drops them on `completed`/`cancelled`/`discarded`, sends `cancel_async_message` (`message_uuid`) best-effort for still-unstarted steers at turn settle and before next `followUp`, and never claims applied delivery.
 
 ## Version gate
 

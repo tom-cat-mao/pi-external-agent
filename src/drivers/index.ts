@@ -18,15 +18,14 @@
  *   QoderStreamJsonDriver  qoder               — LF stream-json with version gate
  *
  * Facts verified by hand against the installed binaries
- * (pi 1.12.0, codex 0.153.4, codebuddy 2.192.0), including
+ * (pi 1.12.0, codex 0.180.0, codebuddy 2.192.0), including
  * the deviations that only showed up when actually running them:
  *
- *   pi       -> the argv prompt is NOT executed in rpc mode; the task has to go
- *               in as {"type":"prompt"} on stdin after startup. `follow_up` only
- *               drains while the agent is running, so a follow-up on an idle
- *               session must be sent as `prompt` (falling back to `follow_up`
- *               if the agent turns out to be busy). `agent_settled` is the
- *               settle signal.
+ *   pi       -> the argv prompt is NOT executed in rpc mode; the task goes in
+ *               as {"type":"prompt"} on stdin after startup. `followUp` always
+ *               sends `prompt` with `streamingBehavior:"followUp"` (starts a run
+ *               when idle, queues into a live run; preflight rejection throws,
+ *               never falls back to bare `follow_up`). `agent_settled` settles.
  *   codex    -> initialize -> `initialized` notification -> thread/start ->
  *               turn/start. Steering requires expectedTurnId to match the active
  *               turn; turn/completed (status completed|interrupted|failed) is the

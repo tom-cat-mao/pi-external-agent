@@ -19,7 +19,7 @@ Priority: `driver.currentModel`/`task.observedModel`→`dispatch.model.requested
 - `pi` rpc (`--mode rpc`): pre-prompt 5s-capped best-effort/post-settle non-blocking `get_state` give `provider/id` and `model.contextWindow`; `message_end`/`turn_end` set `currentModel`/`contextTokens` (`totalTokens` else `input+output+cacheRead+cacheWrite` sum, skipped on error/aborted).
 - `pi` one-shot (`--mode json`): `turn_end` sets `observedModel`, `contextTokens`, meter usage.
 - `codex`: `thread/start`/`thread/started` `thread.model`→`currentModel`; `thread/tokenUsage/updated` `last.totalTokens`→`contextTokens`, `modelContextWindow`→`contextWindow` only (never meter-summed).
-- `claude`: `system/init`/`message.model`→`currentModel`; `modelUsage`→`contextWindow`; deduped main `message.usage` sum→`contextTokens` getter; meter receives positive deltas of cumulative `total_cost_usd`.
+- `claude`: `system/init`/`message.model`→`currentModel`; `modelUsage`→`contextWindow`; deduped main `input_tokens+cache_read_input_tokens+cache_creation_input_tokens` sum→`contextTokens`; meter gets result usage and positive `total_cost_usd` deltas.
 - `qoder`: `system/init`/`message.model` (skip `<synthetic>`)→`currentModel`; `contextWindow` omitted when Qoder reports 0.
 - ACP (`kimi`/`dsh`/`codebuddy`): `model` `configOptions` `currentValue`→display `name` (no invented `provider/` prefix), refreshed on set responses/`config_option_update`; `usage_update` (`used`/`size`)→tokens/window (`ctx=used/size` text).
 
@@ -37,7 +37,7 @@ External-agent never sets/caps/overrides contextWindow (pi lacks `--context-wind
 
 `external_agent_status` (no `taskId`) prepends `Fleet: <D> dispatched · <A> active · <I> inactive (idle sessions) · <E> ended` (` · <R> refused` if >0) plus (when outcomes exist) `Turn outcomes so far: <done> done · <failed> failed · <stopped> stopped`; rows add `model <label>` (`(requested)` unconfirmed), `[bucket]`, brief, worktree lines. Empty session: `"No external agent tasks in this session."` `detailReport` keeps persistent `session:`, adds `session state:`, `model:` (`requested:` when different), `context:` (when known).
 
-`/external_agent_stats` meters pi `turn_end` usage/cost (`source`=agent id; pi `costUsd` only CLI-reported >0, never estimated). `taskRegistry.meter` survives `/reload`, resets on non-reload end (no cross-reset taskId mixing), ignores detached late events (registry identity guard).
+`/external_agent_stats` meters events carrying usage/cost (pi `turn_end`, claude result usage/cost deltas; ACP `usage_update` is context-only; `source`=agent id; pi `costUsd` only CLI-reported >0, never estimated). `taskRegistry.meter` survives `/reload`, resets on non-reload end (no cross-reset taskId mixing), ignores detached late events (registry identity guard).
 
 ## Session and pi 1.12 contracts
 

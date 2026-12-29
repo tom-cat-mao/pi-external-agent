@@ -1,6 +1,6 @@
 # Adapters
 
-Generated from `ADAPTERS`; update both.
+Matrix of `ADAPTERS` in `src/adapters.ts`; keep both in sync.
 
 All seven share one dispatch path; omitted mode uses the default, out-of-range is refused.
 
@@ -35,7 +35,7 @@ Every ACP spawn passes the final `--patch` overlay, replacing dsh's `permission`
 ## Permission mappings
 
 - codex: `--sandbox read-only`/`workspace-write`/`danger-full-access`.
-- pi: readonly pins `--tools` (extension opt-ins refused); write/yolo default `--no-extensions` unless `noExtensions:false` or `-e` via `extensions`.
+- pi: readonly pins `--tools` (extension opt-ins refused); write/yolo pass `--no-extensions` unless `noExtensions:false`, plus `-e` for `extensions`.
 - codebuddy ACP: `dontAsk`+`--settings`+hook/`acceptEdits`/`fullAccess` (one-shot `default`+hook/`acceptEdits`/`bypassPermissions`).
 - claude: persistent stream-json argv carries `--verbose --permission-prompts host` with `dontAsk`/`acceptEdits`/`bypassPermissions`. Under readonly `dontAsk`, CLI denies unapproved tools and skips `can_use_tool` (allow rules, read-only Bash heuristics and hooks apply), preempting the driver's fail-closed `can_use_tool` backstop. Under write (`acceptEdits`) and yolo (`bypassPermissions`), residual host `can_use_tool` prompts are auto-allowed by driver (broader than `acceptEdits` alone); deny rules and hooks still bind.
 - kimi (session; the `-p` spelling pins no tier): `plan`/`auto`/`yolo` over ACP, readonly fail-closed.

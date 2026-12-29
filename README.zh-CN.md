@@ -23,7 +23,7 @@ pi install git:github.com/tom-cat-mao/pi-external-agent@v0.13.0
 | 工具 | 作用 |
 |---|---|
 | `external_agent_start` | 后台派发任务，立即返回 taskId |
-| `external_agent_status` | 查看进度、最近事件和完整回答 |
+| `external_agent_status` | 查看进度与事件、按 offset 分页召回长答案，或省略 taskId 查看舰队汇总 |
 | `external_agent_wait` | 在轮内阻塞等待任务完成 |
 | `external_agent_compare` | 一次阻塞调用把同一任务发给多个 agent，并排收集答案 |
 | `external_agent_stop` | 终止任务（协议取消，再 SIGTERM/SIGKILL） |
@@ -42,7 +42,7 @@ pi install git:github.com/tom-cat-mao/pi-external-agent@v0.13.0
 
 ## 可选能力（opt-in）
 
-默认全部关闭，传参即生效——`template`（输出契约）、`verify`（settle 后跑验收命令）、`isolate`（新建 git worktree）、`board`（JSONL 证据行，仅 compare）、`fromTaskId`（把已结束答案注入另一会话，仅 follow_up）、`offset`（分页召回归档答案，仅 status）、`noExtensions:false` / `extensions`（`-e`，仅 pi write/yolo，开启子 pi 扩展）、`/external_agent_stats`（CLI 自报用量计数）。长答案在 settle 时归档，内联只留句柄 + 摘要，不再全文重放。详见 [docs/capabilities.md](docs/capabilities.md)。
+默认全部关闭，传参即生效——`template`（输出契约）、`verify`（settle 后跑验收命令）、`isolate`（新建 git worktree）、`board`（JSONL 证据行，仅 compare）、`fromTaskId`（把已结束答案注入另一会话，仅 follow_up）、`offset`（分页召回归档答案，仅 status）、`noExtensions:false` / `extensions`（`-e`，仅 pi write/yolo，开启子 pi 扩展）、`/external_agent_stats`（CLI 自报用量计数）。长答案在 settle 时归档，内联只留句柄 + 摘要（或首尾摘录）。详见 [docs/capabilities.md](docs/capabilities.md)。
 
 ## Agent
 

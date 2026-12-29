@@ -6,11 +6,14 @@
  * extension never estimates tokens and never prices them: a field the CLI did
  * not report stays absent in the aggregate instead of becoming a zero, so
  * "unknown" and "reported zero" never collapse into each other. The
- * claude-family adapters are the ones that self-report a cost today
- * (`total_cost_usd`); for every other CLI `costUsd` is simply absent.
- * Claude's persistent stream-json driver reports per-turn cost deltas
- * computed from the CLI's cumulative `total_cost_usd` running total, not
- * the raw running total on each turn's result record.
+ * `costUsd` arrives only on events that carry it: pi usage events with
+ * `usage.cost.total > 0` (`createPiEventParser`, used by `PiRpcDriver` and
+ * the one-shot pi parser) and non-zero `total_cost_usd` result records
+ * (claude family; qoder 1.2.7 hardcodes 0 so none). Claude's persistent
+ * stream-json driver reports per-turn cost deltas computed from the CLI's
+ * cumulative `total_cost_usd` running total, not the raw running total on
+ * each turn's result record. Codex and ACP persistent drivers emit context
+ * occupancy without meter usage samples.
  *
  * Pure module: no pi imports, no I/O, no timers. Wiring into the hub (dispatch
  * time, settle time, the stats command) belongs to the hub (hub/registry.ts; the stats command in index.ts).
