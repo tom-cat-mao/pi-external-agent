@@ -634,6 +634,7 @@ function claudeFamily(
 		degraded,
 		buildDispatch({ task, mode, model, effort }) {
 			const argv = ["-p", task, "--output-format", outputFormat];
+			if (id === "claude" && outputFormat === "stream-json") argv.push("--verbose");
 			// "plan" mode is enforced by the harness; it cannot write or run commands.
 			// "acceptEdits" auto-approves file edits only. bypassPermissions (codebuddy)
 			// runs everything — the codex danger-full-access analogue; verified headless
@@ -1201,6 +1202,21 @@ const piAdapter: Adapter = {
 
 // ---------------------------------------------------------------------------
 
+/**
+ * Effective policy of a persistent claude stream-json session, which pairs
+ * the CLI permission mode with `--permission-prompts host`: residual host
+ * prompts are answered by the driver, not shown to a human.
+ */
+export function claudeSessionPolicy(mode: Mode): string {
+	if (mode === "readonly") {
+		return "persistent claude stream-json: --permission-mode dontAsk with --permission-prompts host. The CLI itself denies unapproved tools and skips can_use_tool callbacks; permissions.allow rules, read-only Bash auto-approval and configured hooks still apply, and the driver's can_use_tool deny is only a backstop.";
+	}
+	if (mode === "write") {
+		return "persistent claude stream-json: --permission-mode acceptEdits with --permission-prompts host. File edits auto-approve in the CLI and every residual can_use_tool prompt reaching the driver is auto-allowed (broader than acceptEdits alone); deny rules and hooks still bind.";
+	}
+	return "persistent claude stream-json: --permission-mode bypassPermissions with --permission-prompts host. Permission checks are bypassed in the CLI and any residual host can_use_tool prompts (for example explicit ask rules or safety checks) are auto-allowed by the driver.";
+}
+
 export const ADAPTERS: Record<AgentId, Adapter> = {
 	codex: codexFamily(
 		"codex",
@@ -1244,38 +1260,38 @@ export const ADAPTERS: Record<AgentId, Adapter> = {
 		// requests cancel an ACP turn outright.
 		buildReadonlySettings,
 	),
-	claude: claudeFamily(
-		"claude",
-		"claude",
-		"Anthropic",
-		"Full coding agent on the Claude Code CLI, driven over stream-json with steer/follow-up like codebuddy: all tiers open, " +
-			"yolo default. Shares pi's own gateway, so no model diversity.",
-		["low", "medium", "high", "xhigh", "max"],
-		"stream-json",
-		// claude-family supports bypassPermissions for yolo mode
-		"bypassPermissions",
-		// Callable, but nothing here has met a real claude endpoint yet: the
-		// stream-json session work is fixture-tested only, so the tool output
-		// carries that caveat until a live run retires it.
-		"unverified against a real endpoint; fixture-tested only",
-		// Claude-family supports persistent sessions via stream-json channel;
-		// initialize handshake + system/init + can_use_tool control requests +
-		// user message frames with uuid for steering. Verified against official
-		// docs that describe --input-format stream-json contract.
-		{
-			steer: true,
-			followUp: true,
-			steerNote: "LF-framed user messages with uuid; sent as priority next / shouldQuery false at next step boundary when active turn detected",
-		},
-		undefined, // no readonlySettings for claude
-		true, // use stream-json mapping
-		// readonly is bounded by the CLI itself: under dontAsk claude denies
-		// every tool the user has not pre-approved, so the driver's
-		// can_use_tool deny is a backstop the CLI preempts, not the enforcer.
-		// User permissions.allow rules and claude's read-only Bash heuristics
-		// still apply under dontAsk (see docs/adapters.md).
-		"cli-mode",
-	),
+	claude: {
+		...claudeFamily(
+			"claude",
+			"claude",
+			"Anthropic",
+			"Full coding agent on the Claude Code CLI, driven over stream-json with steer/follow-up like codebuddy: all tiers open, " +
+				"yolo default. Shares pi's own gateway, so no model diversity.",
+			["low", "medium", "high", "xhigh", "max"],
+			"stream-json",
+			// claude-family supports bypassPermissions for yolo mode
+			"bypassPermissions",
+			// Statically aligned with Claude Code 2.1.358 / SDK 0.3.358 and
+			// fixture-tested only; no real claude endpoint was executed.
+			"not live-tested; fixture-tested only (protocol statically aligned with Claude Code 2.1.358 / SDK 0.3.358)",
+			{
+				steer: true,
+				followUp: true,
+				steerNote:
+					"LF-framed user messages with uuid; sent as priority next / shouldQuery false to fold into the active turn's tool loop at the next step boundary, " +
+					"or miss (stay queued as context for a later turn) when it misses the active loop; never starts a turn and is not confirmed applied",
+			},
+			undefined, // no readonlySettings for claude
+			true, // use stream-json mapping
+			// readonly is bounded by the CLI itself: under dontAsk claude denies
+			// every tool the user has not pre-approved, so the driver's
+			// can_use_tool deny is a backstop the CLI preempts, not the enforcer.
+			// User permissions.allow rules and claude's read-only Bash heuristics
+			// still apply under dontAsk (see docs/adapters.md).
+			"cli-mode",
+		),
+		sessionPolicy: claudeSessionPolicy,
+	},
 	qoder: qoderAdapter,
 	dsh: dshAdapter,
 };

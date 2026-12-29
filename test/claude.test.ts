@@ -12,7 +12,8 @@ test("claude adapter basics", () => {
 	assert.equal(a.enforcesReadOnly, true);
 	// The don't-ask CLI mode is the enforcer, not the driver's can_use_tool deny
 	assert.equal(a.readonlyEnforcement, "cli-mode");
-	assert.equal(a.degraded, "unverified against a real endpoint; fixture-tested only");
+	assert.match(a.degraded ?? "", /fixture-tested only/);
+	assert.match(a.degraded ?? "", /not live-tested/);
 	assert.equal(a.session?.steer, true);
 	assert.equal(a.session?.followUp, true);
 	assert.match(a.session?.steerNote ?? "", /LF-framed user messages/);
@@ -101,7 +102,8 @@ test("claude session driver argv is the stream-json channel with permission mode
 	const driver = SESSION_DRIVERS.claude!();
 	assert.equal(driver.stdinFormat, "stream-json");
 	const ro = driver.buildArgv({ task: "t", cwd: "/tmp", mode: "readonly", model: "claude-3-sonnet", effort: "high" });
-	assert.deepEqual(ro.slice(0, 5), ["-p", "--output-format", "stream-json", "--input-format", "stream-json"]);
+	assert.deepEqual(ro.slice(0, 6), ["-p", "--output-format", "stream-json", "--verbose", "--input-format", "stream-json"]);
+	assert.equal(ro[ro.indexOf("--permission-prompts") + 1], "host");
 	assert.equal(ro[ro.indexOf("--permission-mode") + 1], "dontAsk");
 	assert.equal(ro[ro.indexOf("--model") + 1], "claude-3-sonnet");
 	assert.equal(ro[ro.indexOf("--effort") + 1], "high");
