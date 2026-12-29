@@ -90,10 +90,12 @@ test("enforcement labels reach the receipt and expand to what the caller reads",
 	assert.equal(claude?.readOnlyEnforcement, "cli-mode");
 	assert.match(enforcementDisplay(claude!), /cli-mode \(dontAsk denies everything not pre-approved\)/);
 
-
 	const kimi = receiptFromStartArgs({ agent: "kimi", task: "audit", mode: "readonly", cwd: "/tmp" }, "/tmp");
 	assert.equal(kimi?.readOnlyEnforcement, "plan-mode-guard");
 	assert.match(enforcementDisplay(kimi!), /plan-mode guard \(Write\/Edit vetoed\) \+ driver-rejected prompts/);
+
+	const legacy = { ...claude!, readOnlyEnforcement: "driver-rejected-prompts" as const };
+	assert.match(enforcementDisplay(legacy), /^driver-rejected prompts \(no tier pinned by target harness\)$/);
 });
 
 test("kimi: the one-shot spelling is yolo-only, and the ACP session carries the real tiers", () => {
