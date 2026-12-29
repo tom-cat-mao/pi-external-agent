@@ -19,7 +19,7 @@ one-shot process otherwise.
 |---|---|---|---|---|---|---|---|
 | `codex` | OpenAI (`codex`) | Primary workhorse for code writing and task execution | harness: `--sandbox read-only` | off, minimal–xhigh | yes | yes | — |
 | `pi` | pi itself (`pi`) | Workhorse with a fully configurable model (`model` → child `--model`, fuzzy-resolved against host `modelRegistry` with optional `:thinking` suffix; ambiguous/unknown fails closed) | harness: `--tools read,grep,find,ls`; no sandbox, so write ≈ yolo | off–max | yes | yes | — |
-| `kimi` | Moonshot (`kimi`) | Execution workhorse like codex and pi; tiers are real over its ACP session | plan-mode guard vetoes Write/Edit + driver rejects permission prompts | off–max (session only) | no | yes | — |
+| `kimi` | Moonshot (`kimi`) | Execution workhorse like codex and pi; tiers over its ACP session | plan-mode guard vetoes Write/Edit + driver rejects prompts (delegated subagent writes not confined) | off–max (session only) | yes, capability-gated | yes | — |
 | `codebuddy` | Tencent (`codebuddy`) | Fast repository explorer; a full execution agent too | best effort: default mode + `--settings` deny rules + PreToolUse Bash hook (silent denies) | minimal–max | yes | yes | — |
 | `claude` | Anthropic (`claude`) | Full coding agent; shares pi's gateway, so no model diversity | CLI mode `dontAsk` denies anything not pre-approved | low–max | yes | yes | unverified against a real endpoint; fixture-tested only |
 | `qoder` | Alibaba Qoder (`qodercli`) | Third independent executor or reviewer | harness: `dont_ask` + built-in tool allowlist; MCP and Agent launches denied | off, low–max (no `minimal`) | yes, version-gated | yes | — |
@@ -74,11 +74,15 @@ Builtins:
 
 Both need the agent's persistent session; all seven agents have one.
 
-- `external_agent_steer` works on codex, pi, codebuddy, claude and qoder. It is not an interrupt: the message lands at the next step boundary. If
+- `external_agent_steer` works on codex, pi, kimi (when advertised), codebuddy, claude
+  and qoder. It is not an interrupt: the message lands at a step boundary. If
   the turn already ended, use `external_agent_follow_up`.
-- `kimi` and `dsh` are follow-up only: a concurrent prompt is rejected and no
-  steer method is advertised. A steer call is refused, never queued or claimed as
-  delivered.
+- `kimi` steering uses `_session/steering` and works only when `initialize`
+  advertises top-level `_meta.steering.supported === true`. Otherwise steer is
+  refused with a reason and follow-up still works; concurrent `session/prompt`
+  is never used for steering.
+- `dsh` is follow-up only: a concurrent prompt is rejected and no steer method is
+  advertised. A steer call is refused, never queued or claimed as delivered.
 - `qoder` steering requires an announced stable `qodercli_version` >= 1.1.49; a
   missing, malformed, prerelease or older version refuses with the reported version,
   while start, status, follow-up and stop keep working.

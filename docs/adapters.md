@@ -8,7 +8,7 @@ All seven share one dispatch path; omitted mode uses the default, out-of-range i
 |---|---|---|---|---|---|---|---|---|
 | `codex` | OpenAI (`codex`) | yolo | readonly–yolo | yes: `--sandbox read-only` | off, minimal–xhigh | yes | yes | — |
 | `pi` | pi itself (`pi`) | yolo | readonly–yolo | yes: `--tools read,grep,find,ls` | off–max | yes | yes | — |
-| `kimi` | Moonshot (`kimi`) | yolo | readonly–yolo | yes: plan-mode guard vetoes Write/Edit + driver-rejected prompts | off–max, session-only (one-shot refused) | no | yes | — |
+| `kimi` | Moonshot (`kimi`) | yolo | readonly–yolo | plan-mode guard vetoes Write/Edit + driver-rejected prompts (delegated subagent writes not confined) | off–max, session-only (one-shot refused) | yes, capability-gated | yes | — |
 | `codebuddy` | Tencent (`codebuddy`) | yolo | readonly–yolo | best-effort: `default` + `--settings` + PreToolUse Bash hook | minimal–max (no off) | yes | yes | — |
 | `claude` | Anthropic (`claude`) | yolo | readonly–yolo | yes: `dontAsk` mode denies what was not pre-approved | low–max | yes | yes | fixture-tested only |
 | `qoder` | Alibaba (`qodercli`) | yolo | readonly–yolo | yes: `dont_ask` + built-in tool allowlist | off, low–max (no minimal) | yes, version-gated | yes | — |
@@ -18,7 +18,7 @@ Read-only names the enforcement layer; `degraded` marks a known-degraded upstrea
 
 ## kimi: tiers over ACP, print mode still yolo-only
 
-A dispatch boots `kimi acp`, sets the tier with `session/set_mode` before the first prompt (`readonly` → `plan`, `write` → `auto`, `yolo` → `yolo`) and configures effort and model per session. The one-shot `-p` spelling pins no tier and refuses effort. Details: [kimi.md](kimi.md).
+A dispatch boots `kimi acp`, sets the tier with `session/set_mode` before the first prompt (`readonly` → `plan`, `write` → `auto`, `yolo` → `yolo`) and configures effort and model per session. Steer uses `_session/steering` only when top-level `_meta.steering.supported` is true; otherwise `external_agent_steer` refuses without sending RPC and follow-up still works. The one-shot `-p` spelling pins no tier and refuses effort. Details: [kimi.md](kimi.md).
 
 ## qoder: steering version gate
 
