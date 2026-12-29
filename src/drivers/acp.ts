@@ -216,6 +216,7 @@ export class AcpDriver extends BaseSessionDriver implements SessionDriver {
 
 	private sessionId: string | undefined;
 	private steerMethod: string | undefined;
+	private initResult: unknown;
 	private activePromptId: number | undefined;
 	private messageBuffer = "";
 	private thoughtBuffer = "";
@@ -285,11 +286,16 @@ export class AcpDriver extends BaseSessionDriver implements SessionDriver {
 			ACP_METHODS.initialize,
 			{
 				protocolVersion: 1,
-				clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
+				clientCapabilities: {
+					fs: { readTextFile: false, writeTextFile: false },
+					terminal: false,
+					...(this.dialect.sessionNotices ? { session: { notices: {} } } : {}),
+				},
 				clientInfo: { name: "pi-external-agent", version: "1.0" },
 			},
 			HANDSHAKE_TIMEOUT_MS,
 		);
+		this.initResult = init;
 
 		// The steer method is advertised, not fixed: take it from whichever
 		// vendor namespace offers one, so a rename cannot break us silently.
@@ -393,8 +399,34 @@ export class AcpDriver extends BaseSessionDriver implements SessionDriver {
 		this.notify(ACP_METHODS.sessionCancel, { sessionId: this.sessionId });
 	}
 
+	get steerUnavailableReason(): string | undefined {
+		if (!this.dialect.steerExtension) return undefined;
+		return this.dialect.steerExtension.isSupported(this.initResult)
+			? undefined
+			: this.dialect.steerExtension.unsupportedReason;
+	}
+
+	override async steer(message: string): Promise<SteerResult> {
+		if (this.steerUnavailableReason) return { accepted: false, reason: this.steerUnavailableReason };
+		return super.steer(message);
+	}
+
 	protected async sendSteer(message: string): Promise<SteerResult> {
 		if (!this.sessionId) return { accepted: false, reason: `no ${this.dialect.id} session` };
+
+		if (this.dialect.steerExtension) {
+			if (!this.active) return { accepted: false, reason: "no turn is currently running" };
+			try {
+				const res = await this.request(
+					this.dialect.steerExtension.method,
+					{ sessionId: this.sessionId, prompt: [{ type: "text", text: message }] },
+					COMMAND_TIMEOUT_MS,
+				);
+				return this.dialect.steerExtension.parseResponse(res);
+			} catch (err) {
+				return { accepted: false, reason: err instanceof Error ? err.message : String(err) };
+			}
+		}
 
 		if (this.steerMethod) {
 			try {
@@ -447,11 +479,12 @@ export class AcpDriver extends BaseSessionDriver implements SessionDriver {
 			.catch((err: Error) => {
 				if (id !== this.activePromptId) return;
 				this.activePromptId = undefined;
+				this.flushTurnBuffers();
 				this.settle({ status: "failed", error: err.message });
 			});
 	}
 
-	private finishTurn(stopReason: unknown, meta?: unknown): void {
+	private flushTurnBuffers(): void {
 		// Chunks are incremental; emit one assembled message so callers never
 		// see the answer shredded into per-token events.
 		if (this.messageBuffer.trim()) this.emit({ kind: "message", text: this.messageBuffer.trim() });
@@ -459,6 +492,10 @@ export class AcpDriver extends BaseSessionDriver implements SessionDriver {
 			this.emit({ kind: "reasoning", text: this.thoughtBuffer.trim().slice(0, MAX_THOUGHT_CHARS) });
 		}
 		this.resetTurnBuffers();
+	}
+
+	private finishTurn(stopReason: unknown, meta?: unknown): void {
+		this.flushTurnBuffers();
 		// ACP stop reasons: end_turn / max_tokens / max_turn_requests / refusal /
 		// cancelled. codebuddy reports quota and model failures as a SUCCESSFUL
 		// prompt response with stopReason "refusal" and the real error buried in
@@ -520,6 +557,15 @@ export class AcpDriver extends BaseSessionDriver implements SessionDriver {
 			case "agent_message_chunk": {
 				const content = update.content;
 				if (content?.type === "text" && typeof content.text === "string") this.messageBuffer += content.text;
+				return;
+			}
+			case "notice": {
+				const text =
+					[update.title, update.description]
+						.filter((s): s is string => typeof s === "string" && s.length > 0)
+						.join(": ")
+						.slice(0, 300) || "session notice";
+				this.emit({ kind: "warning", text });
 				return;
 			}
 			case "agent_thought_chunk": {
