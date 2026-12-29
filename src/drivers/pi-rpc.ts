@@ -89,6 +89,12 @@ export class PiRpcDriver extends StdioProcess implements SessionDriver {
 		// fire-and-forget. Neither blocks a running turn.
 		const state = await this.command({ type: "get_state" }, 5_000).catch(() => undefined);
 		if (state?.success) this.applyState(state.data);
+		if (input.effort && state?.success && typeof state.data?.thinkingLevel === "string" && state.data.thinkingLevel !== input.effort) {
+			this.emitEvent({
+				kind: "warning",
+				text: `pi clamped thinking effort "${input.effort}" to "${state.data.thinkingLevel}" for the resolved model`,
+			});
+		}
 		if (!this.alive || this.cancelRequested) {
 			throw new Error(this.spawnError ?? "pi rpc session closed before the prompt could be sent");
 		}
@@ -150,9 +156,12 @@ export class PiRpcDriver extends StdioProcess implements SessionDriver {
 
 	async cancel(): Promise<void> {
 		if (!this.alive) return;
+		// abort does not clear queued steering/follow-up messages in pi; clear
+		// them first so an old queued steer cannot surface in a later turn.
+		this.cancelRequested = true;
+		await this.command({ type: "clear_queue" }, 5_000).catch(() => undefined);
 		// pi's `abort` command awaits idle before replying, so its response arrives
 		// after agent_settled; the local flag is what lets pre-1.1 pi classify the stop.
-		this.cancelRequested = true;
 		await this.command({ type: "abort" }, 5_000).catch(() => undefined);
 	}
 
@@ -274,6 +283,12 @@ export class PiRpcDriver extends StdioProcess implements SessionDriver {
 			this.compacting = false;
 			const aborted = this.cancelRequested || obj.aborted === true || this.lastStopReason === "aborted";
 			const failed = !aborted && this.lastStopReason === "error";
+			if (failed) {
+				this.emitEvent({
+					kind: "error",
+					text: (this.lastErrorMessage || "pi assistant response stopped with error").slice(0, 500),
+				});
+			}
 			this.settle(
 				aborted
 					? { status: "cancelled" }
@@ -292,9 +307,19 @@ export class PiRpcDriver extends StdioProcess implements SessionDriver {
 			return;
 		}
 
+		// Intermediate failed attempts may still be auto-retried and recover; only
+		// agent_settled reports a terminal error, once. Suppress retry-end failure
+		// duplicates for the same reason.
+		if (obj.type === "message_end" && obj.message?.role === "assistant" && obj.message?.stopReason === "error") return;
+		if (obj.type === "auto_retry_end" && obj.success === false) return;
+
 		// Reuse the one-shot pi parser: message_end / turn_end /
 		// tool_execution_start have identical shapes in rpc mode.
 		const event = ADAPTERS.pi.parseEvent(line);
-		if (event) for (const cb of this.eventCbs) cb(event);
+		if (event) this.emitEvent(event);
+	}
+
+	private emitEvent(event: AgentEvent): void {
+		for (const cb of this.eventCbs) cb(event);
 	}
 }

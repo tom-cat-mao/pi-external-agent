@@ -1029,6 +1029,12 @@ export function effortSessionNote(agent: AgentId, effort: Effort): string {
 			"the token must appear in the model's advertised configOptions or the session start is refused."
 		);
 	}
+	if (agent === "pi") {
+		return (
+			`Passed as --thinking "${effort}"; pi clamps an unsupported level to the model's thinkingLevelMap ` +
+			"(persistent sessions emit a warning naming the applied level when clamped)."
+		);
+	}
 	if (agent === "kimi") {
 		return (
 			`Set inside the ACP session as session/set_config_option thinking=${kimiThinkingToken(effort)}; kimi advertises that vocabulary per session, ` +
@@ -1343,6 +1349,7 @@ function startOneshotTask(
 		notifyFleetChanged();
 	});
 
+	const parseEventLine = adapter.createEventParser?.() ?? ((line: string) => adapter.parseEvent(line));
 	let buffer = "";
 	proc.stdout?.setEncoding("utf8");
 	proc.stdout?.on("data", (chunk: string) => {
@@ -1353,7 +1360,7 @@ function startOneshotTask(
 		for (const raw of lines) {
 			const line = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
 			if (!line.trim()) continue;
-			const event = adapter.parseEvent(line);
+			const event = parseEventLine(line);
 			if (!event) continue;
 			pushEvent(task, event);
 		}
@@ -1368,7 +1375,7 @@ function startOneshotTask(
 		// Flush any trailing partial line: the Claude family emits a single blob
 		// with no terminating newline.
 		if (buffer.trim()) {
-			const event = adapter.parseEvent(buffer.trim());
+			const event = parseEventLine(buffer.trim());
 			if (event) pushEvent(task, event);
 		}
 		task.exitCode = code;

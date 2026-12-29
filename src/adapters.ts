@@ -307,6 +307,8 @@ export interface Adapter {
 	buildDispatch(input: BuildArgsInput): AdapterDispatch;
 	/** Return null for lines that carry no useful signal. */
 	parseEvent(line: string): AgentEvent | null;
+	/** Optional per-process stateful parser (for streams where error events can be retried). */
+	createEventParser?(): (line: string) => AgentEvent | null;
 	/** Optional final-answer extraction when the stream alone is ambiguous. */
 	finalAnswer?(events: AgentEvent[]): string | undefined;
 }
@@ -971,6 +973,42 @@ const dshAdapter: Adapter = {
  * on its own. Callers can opt out (`noExtensions: false`) or pass explicit `-e`
  * entries in write/yolo; readonly keeps the fixed built-in tool allowlist.
  */
+/**
+ * Stateful parser for pi's JSON event stream: an attempt that ends in
+ * `stopReason:"error"` may still be retried and recover. Hold the error until
+ * `agent_settled` so only a run that actually settles in error emits `error`.
+ */
+export function createPiEventParser(): (line: string) => AgentEvent | null {
+	let pendingError: string | undefined;
+	return (line: string): AgentEvent | null => {
+		let obj: any;
+		try {
+			obj = JSON.parse(line);
+		} catch {
+			return null;
+		}
+		if (!obj || typeof obj !== "object") return null;
+		if (obj.type === "agent_start" || obj.type === "turn_start") pendingError = undefined;
+		if (obj.type === "message_end" && obj.message?.role === "assistant") {
+			pendingError =
+				obj.message.stopReason === "error"
+					? typeof obj.message.errorMessage === "string" && obj.message.errorMessage
+						? obj.message.errorMessage
+						: "assistant response stopped with error"
+					: undefined;
+			if (obj.message.stopReason === "error") return null;
+		}
+		if (obj.type === "auto_retry_end" && obj.success === false) return null;
+		if (obj.type === "agent_settled") {
+			if (!pendingError) return null;
+			const text = pendingError.slice(0, 500);
+			pendingError = undefined;
+			return { kind: "error", text };
+		}
+		return piAdapter.parseEvent(line);
+	};
+}
+
 const piAdapter: Adapter = {
 	id: "pi",
 	bin: "pi",
@@ -1016,10 +1054,11 @@ const piAdapter: Adapter = {
 			effort: effortReceipt(
 				effort,
 				true,
-				"Passed to the child pi as --thinking; if the model parameter also carries a :<thinking> suffix, both are forwarded and pi's CLI resolves precedence.",
+				"Passed to the child pi as --thinking (clamped to the model's thinkingLevelMap when unsupported; persistent sessions warn on clamp). If model also carries :<thinking>, both are passed.",
 			),
 		};
 	},
+	createEventParser: createPiEventParser,
 	parseEvent(line) {
 		let obj: any;
 		try {
