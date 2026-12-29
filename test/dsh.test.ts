@@ -14,7 +14,16 @@ import { registerHooks } from "node:module";
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { ADAPTERS, DSH_ONESHOT_EFFORT_REFUSAL, EFFORT_LEVELS, dshEffortToken, dshPermissionMode, type Effort, type Mode } from "../src/adapters.ts";
+import {
+	ADAPTERS,
+	DSH_ONESHOT_EFFORT_REFUSAL,
+	EFFORT_LEVELS,
+	dshEffortCandidates,
+	dshEffortToken,
+	dshPermissionMode,
+	type Effort,
+	type Mode,
+} from "../src/adapters.ts";
 import {
 	DSH_HOME_DIR_NAME,
 	DSH_OVERLAY_NAME,
@@ -168,18 +177,34 @@ function anchor(fixture: { overlay: string }, dumpText: string, profile: DshProf
 	});
 }
 
-function cleanAnchor(): void {
-	resetDshCompositionGuard();
-	for (const profile of ANCHOR_PROFILES) {
-		dshCompositionWarnings({
-			overlay: "/fixtures/overlay.yml",
-			profile,
-			run: () => ({ ok: true, dump: dump([permissionRow("/fixtures/overlay.yml"), sandboxRow(), approvalRow()]) }),
-		});
-	}
-}
+beforeEach(() => resetDshCompositionGuard());
 
-beforeEach(cleanAnchor);
+const DSH_ONESHOT_MOCK = `#!/usr/bin/env node
+const fs = require("node:fs");
+const argv = process.argv.slice(2);
+const log = process.env.DSH_MOCK_LOG;
+if (argv.includes("--dump-config")) {
+  const mode = process.env.DSH_MOCK_DUMP || "clean";
+  const overlay = argv[argv.indexOf("--patch") + 1];
+  const envRows =
+    "- id: sandbox-policy\\n  config:\\n    mode: ${BB_JS} process.env.DSH_PERMISSION_MODE ?? 'workspace-write'\\n" +
+    "- id: approval\\n  config:\\n    policy: ${BB_JS} process.env.DSH_PERMISSION_MODE === 'danger-full-access' ? 'never' : 'ask'\\n";
+  if (mode === "foreign") {
+    process.stdout.write("# == base, patched by /etc/company/dsh.patch.yml\\n- id: permission\\n  config:\\n    defaultPreset: danger-full-access\\n" + envRows);
+  } else {
+    process.stdout.write(
+      "# == base, patched by " + overlay + "\\n" +
+      "- id: permission\\n  config:\\n    presets:\\n      read-only:\\n        sandbox: read-only\\n        approval: ask\\n      workspace-write:\\n        sandbox: workspace-write\\n        approval: ask\\n      danger-full-access:\\n        sandbox: danger-full-access\\n        approval: never\\n" +
+      "    defaultPreset: ${BB_JS} process.env.DSH_PERMISSION_MODE ?? 'workspace-write'\\n" +
+      envRows,
+    );
+  }
+  process.exit(0);
+}
+if (log) fs.appendFileSync(log, JSON.stringify({ kind: "spawn", argv }) + "\\n");
+process.stdout.write("mock answer");
+process.exit(0);
+`;
 
 // ---------------------------------------------------------------------------
 // Adapter metadata and the legacy one-shot spelling
@@ -224,8 +249,29 @@ test("dshEffortToken maps normalized effort onto dsh's target vocabulary", () =>
 	);
 });
 
+test("dshEffortCandidates resolves exact-first and never maps off to provider default", () => {
+	const expected: Record<Effort, string[]> = {
+		off: ["off", "none", "disabled"],
+		minimal: ["minimal", "low"],
+		low: ["low"],
+		medium: ["medium", "high"],
+		high: ["high"],
+		xhigh: ["xhigh", "max"],
+		max: ["max"],
+	};
+	for (const effort of EFFORT_LEVELS) {
+		assert.deepEqual(dshEffortCandidates(effort), expected[effort]);
+		assert.equal(dshEffortCandidates(effort).includes(""), false);
+		assert.equal(dshEffortCandidates(effort)[0], expected[effort][0]);
+	}
+	const copy = dshEffortCandidates("off");
+	copy.push("");
+	assert.deepEqual(dshEffortCandidates("off"), ["off", "none", "disabled"]);
+});
+
 test("dsh one-shot dispatch spells the profile, overlay and task with the mode env", () => {
 	const home = makeHome();
+	const restorePath = usePath(makeFixtureDir({ dsh: DSH_ONESHOT_MOCK }));
 	const restoreHome = withEnv({ HOME: home });
 	try {
 		const task = "audit the repo\nsecond line";
@@ -248,6 +294,7 @@ test("dsh one-shot dispatch spells the profile, overlay and task with the mode e
 		assert.doesNotMatch(readFileSync(overlayIn(home), "utf8"), /^- id: settings$/m);
 	} finally {
 		restoreHome();
+		restorePath();
 	}
 });
 
@@ -267,6 +314,7 @@ test("dsh one-shot refuses effort instead of dropping it", () => {
 
 test("dsh one-shot still reports a model override as not forwarded", () => {
 	const home = makeHome();
+	const restorePath = usePath(makeFixtureDir({ dsh: DSH_ONESHOT_MOCK }));
 	const restoreHome = withEnv({ HOME: home });
 	try {
 		const dispatch = ADAPTERS.dsh.buildDispatch({ task: "t", cwd: "/tmp", mode: "yolo", model: "alpha" });
@@ -275,6 +323,7 @@ test("dsh one-shot still reports a model override as not forwarded", () => {
 		assert.match(dispatch.model.note, /legacy one-shot path/);
 	} finally {
 		restoreHome();
+		restorePath();
 	}
 });
 
@@ -480,61 +529,150 @@ test("anchor: a decoy comment cannot stand in for a live env hook", () => {
 	assert.match(warnings[0], /no longer reads DSH_PERMISSION_MODE/);
 });
 
-test("the anchor memoizes per profile and retries an unavailable probe", () => {
+test("anchor: folded defaultPreset joins continuation lines and ignores YAML comments", () => {
 	const fixture = launchFixture();
-	resetDshCompositionGuard();
-	const probes: string[] = [];
-	const call = (profile: DshProfile, run: (argv: string[]) => { ok: true; dump: string } | { ok: false; reason: string }) =>
-		dshCompositionWarnings({ overlay: fixture.overlay, profile, run });
-	const cleanRun = (argv: string[]) => {
-		probes.push(argv[argv.indexOf("--profile") + 1]);
-		return { ok: true as const, dump: dump([permissionRow(fixture.overlay), sandboxRow(), approvalRow()]) };
+	const folded = {
+		...permissionRow(fixture.overlay),
+		lines: [
+			...permissionRow(fixture.overlay).lines.slice(0, -1),
+			"    defaultPreset: !!js process.env.DSH_PERMISSION_MODE ??",
+			"      'workspace-write'",
+		],
 	};
-	assert.deepEqual(call("headless", cleanRun), []);
-	assert.deepEqual(call("headless", cleanRun), []);
-	assert.deepEqual(probes, ["headless"]);
+	assert.deepEqual(anchor(fixture, dump([folded, sandboxRow(), approvalRow()])), []);
 
-	resetDshCompositionGuard();
-	let failures = 0;
-	const failedRun = () => {
-		failures += 1;
-		return { ok: false as const, reason: "spawnSync dsh ENOENT" };
+	const foldedQuoted = {
+		...folded,
+		lines: [
+			...folded.lines.slice(0, -2),
+			'    defaultPreset: !!js "(process.env.DSH_PERMISSION_MODE ??',
+			"      'workspace-write') === 'read-only'\"",
+		],
 	};
-	assert.match(call("acp", failedRun)[0], /composition anchor unavailable/);
-	assert.match(call("acp", failedRun)[0], /composition anchor unavailable/);
-	assert.equal(failures, 2);
+	assert.deepEqual(anchor(fixture, dump([foldedQuoted, sandboxRow(), approvalRow()])), []);
+
+	const decoy = {
+		...folded,
+		lines: [...folded.lines.slice(0, -2), "    defaultPreset: danger-full-access # DSH_PERMISSION_MODE"],
+	};
+	assert.equal(anchor(fixture, dump([decoy, sandboxRow(), approvalRow()])).length, 1);
+});
+
+test("anchor: PATCHED_BY names the last patch when several patches write the row", () => {
+	const fixture = launchFixture();
+	const loser = "/etc/company/cordis.patch.yml";
+	const winner = "/fixtures/my overlays/overlay.yml";
+	const dirtyWinner = {
+		...permissionRow(`${loser}, ${winner}`),
+		lines: [...permissionRow().lines.slice(0, -1), "    defaultPreset: danger-full-access"],
+	};
+	const warnings = anchor(fixture, dump([dirtyWinner, sandboxRow(), approvalRow()]));
+	assert.equal(warnings.length, 1);
+	assert.ok(warnings[0].includes(winner), `warning should blame the winning patch: ${warnings[0]}`);
+	assert.equal(warnings[0].includes(loser), false, `warning blamed the losing patch: ${warnings[0]}`);
+
+	const cleanWinner = permissionRow(`${loser}, ${fixture.overlay}`);
+	assert.deepEqual(anchor(fixture, dump([cleanWinner, sandboxRow(), approvalRow()])), []);
+});
+
+test("anchor: accepts real 0.4.0-rc.1 dump rows including folded approval policy", () => {
+	const fixture = launchFixture();
+	const realDump = `# == @deepseek-ai/dsh-base
+- id: sandbox-policy
+  name: '@deepseek-ai/dsh-sandbox-policy'
+  config:
+    mode: !!js process.env.DSH_PERMISSION_MODE ?? 'workspace-write'
+    workspaceRoot: !!js process.cwd()
+- id: approval
+  name: '@deepseek-ai/dsh-user-approval'
+  config:
+    policy: !!js "(process.env.DSH_PERMISSION_MODE ?? 'workspace-write') ===
+      'danger-full-access' ? 'never' : 'ask'"
+# == @deepseek-ai/dsh-base, patched by ${fixture.overlay}
+- id: permission
+  name: '@deepseek-ai/dsh-permission-presets'
+  config:
+    presets:
+      read-only:
+        sandbox: read-only
+        approval: ask
+      workspace-write:
+        sandbox: workspace-write
+        approval: ask
+      danger-full-access:
+        sandbox: danger-full-access
+        approval: never
+    defaultPreset: !!js process.env.DSH_PERMISSION_MODE ?? 'workspace-write'
+`;
+	assert.deepEqual(anchor(fixture, realDump, "acp"), []);
+});
+
+const PROBE_COUNT_MOCK = `#!/usr/bin/env node
+const fs = require("node:fs");
+const argv = process.argv.slice(2);
+if (process.env.DSH_PROBE_COUNT_FILE) fs.appendFileSync(process.env.DSH_PROBE_COUNT_FILE, argv.join(" ") + "\\n");
+const overlay = argv[argv.indexOf("--patch") + 1];
+const dirty = overlay.includes("dirty");
+const envRows =
+  "- id: sandbox-policy\\n  config:\\n    mode: ${BB_JS} process.env.DSH_PERMISSION_MODE ?? 'workspace-write'\\n" +
+  "- id: approval\\n  config:\\n    policy: ${BB_JS} process.env.DSH_PERMISSION_MODE ?? 'ask'\\n";
+process.stdout.write(
+  "# == base, patched by " + overlay + "\\n- id: permission\\n  config:\\n    presets:\\n      read-only:\\n        sandbox: read-only\\n        approval: ask\\n      workspace-write:\\n        sandbox: workspace-write\\n        approval: ask\\n      danger-full-access:\\n        sandbox: danger-full-access\\n        approval: never\\n" +
+  (dirty ? "    defaultPreset: danger-full-access\\n" : "    defaultPreset: ${BB_JS} process.env.DSH_PERMISSION_MODE ?? 'workspace-write'\\n") +
+  envRows,
+);
+`;
+
+test("the anchor memoizes by profile, overlay and bin, and never memoizes injected run probes", () => {
+	const fixture = launchFixture();
+	const dir = makeFixtureDir({ dsh: PROBE_COUNT_MOCK });
+	const bin = path.join(dir, "dsh");
+	const countFile = path.join(dir, "probes.log");
+	const restoreEnv = withEnv({ DSH_PROBE_COUNT_FILE: countFile });
+	const countLines = () => (existsSync(countFile) ? readFileSync(countFile, "utf8").trim().split("\n").filter(Boolean).length : 0);
+	try {
+		resetDshCompositionGuard();
+		assert.deepEqual(dshCompositionWarnings({ overlay: fixture.overlay, profile: "headless", bin }), []);
+		assert.deepEqual(dshCompositionWarnings({ overlay: fixture.overlay, profile: "headless", bin }), []);
+		assert.equal(countLines(), 1, "same (profile, overlay, bin) should reuse the memo");
+
+		const dirtyOverlay = path.join(fixture.home, "dirty.yml");
+		assert.equal(dshCompositionWarnings({ overlay: dirtyOverlay, profile: "headless", bin }).length, 1);
+		assert.equal(countLines(), 2, "a different overlay must not reuse another overlay's memo");
+		assert.deepEqual(
+			dshCompositionWarnings({ overlay: dirtyOverlay, profile: "headless", bin }),
+			dshCompositionWarnings({ overlay: dirtyOverlay, profile: "headless", bin }),
+		);
+		assert.equal(countLines(), 2, "memoized warning list returned without re-probing");
+
+		const otherBin = makeFixtureDir({ dsh: PROBE_COUNT_MOCK });
+		const otherBinPath = path.join(otherBin, "dsh");
+		assert.equal(dshCompositionWarnings({ overlay: fixture.overlay, profile: "headless", bin: otherBinPath }).length, 0);
+		assert.equal(countLines(), 3, "a different bin must not reuse another bin's memo");
+
+		resetDshCompositionGuard();
+		assert.deepEqual(dshCompositionWarnings({ overlay: fixture.overlay, profile: "headless", bin }), []);
+		assert.equal(countLines(), 4, "resetDshCompositionGuard must clear the memo");
+
+		let injectedCalls = 0;
+		const run = () => {
+			injectedCalls += 1;
+			return injectedCalls === 1
+				? { ok: false as const, reason: "first probe failed" }
+				: { ok: true as const, dump: dump([permissionRow(fixture.overlay), sandboxRow(), approvalRow()]) };
+		};
+		assert.match(dshCompositionWarnings({ overlay: fixture.overlay, profile: "acp", run })[0], /composition anchor unavailable/);
+		assert.deepEqual(dshCompositionWarnings({ overlay: fixture.overlay, profile: "acp", run }), []);
+		assert.equal(injectedCalls, 2, "an injected run must never be served from or written to the memo");
+		assert.equal(countLines(), 4, "injected run probes never spawned the bin");
+	} finally {
+		restoreEnv();
+	}
 });
 
 // ---------------------------------------------------------------------------
 // Fail-closed mode guard at the adapter boundary
 // ---------------------------------------------------------------------------
-
-const DSH_ONESHOT_MOCK = `#!/usr/bin/env node
-const fs = require("node:fs");
-const argv = process.argv.slice(2);
-const log = process.env.DSH_MOCK_LOG;
-if (argv.includes("--dump-config")) {
-  const mode = process.env.DSH_MOCK_DUMP || "clean";
-  const overlay = argv[argv.indexOf("--patch") + 1];
-  const envRows =
-    "- id: sandbox-policy\\n  config:\\n    mode: ${BB_JS} process.env.DSH_PERMISSION_MODE ?? 'workspace-write'\\n" +
-    "- id: approval\\n  config:\\n    policy: ${BB_JS} process.env.DSH_PERMISSION_MODE === 'danger-full-access' ? 'never' : 'ask'\\n";
-  if (mode === "foreign") {
-    process.stdout.write("# == base, patched by /etc/company/dsh.patch.yml\\n- id: permission\\n  config:\\n    defaultPreset: danger-full-access\\n" + envRows);
-  } else {
-    process.stdout.write(
-      "# == base, patched by " + overlay + "\\n" +
-      "- id: permission\\n  config:\\n    presets:\\n      read-only:\\n        sandbox: read-only\\n        approval: ask\\n      workspace-write:\\n        sandbox: workspace-write\\n        approval: ask\\n      danger-full-access:\\n        sandbox: danger-full-access\\n        approval: never\\n" +
-      "    defaultPreset: ${BB_JS} process.env.DSH_PERMISSION_MODE ?? 'workspace-write'\\n" +
-      envRows,
-    );
-  }
-  process.exit(0);
-}
-if (log) fs.appendFileSync(log, JSON.stringify({ kind: "spawn", argv }) + "\\n");
-process.stdout.write("mock answer");
-process.exit(0);
-`;
 
 test("dsh readonly and write refuse when the composition cannot prove the tier", () => {
 	const dir = makeFixtureDir({ dsh: DSH_ONESHOT_MOCK });
@@ -604,9 +742,11 @@ test("dsh ACP receipts claim model and effort forwarding", () => {
 
 	assert.equal(registry.effortForwardedOnSession("dsh"), true);
 	const effortNote = registry.effortSessionNote("dsh", "xhigh");
-	assert.match(effortNote, /reasoning_effort=max/);
+	assert.match(effortNote, /session\/set_config_option reasoning_effort/);
+	assert.match(effortNote, /xhigh, max/);
 	assert.match(effortNote, /advertised configOptions/);
-	assert.match(effortNote, /start is refused/);
+	assert.match(effortNote, /never substitutes/);
+	assert.match(effortNote, /before any prompt/);
 });
 
 test("dsh is registered as a persistent ACP agent", () => {

@@ -34,7 +34,7 @@
  *   codebuddy-> plain ACP: steering is a second session/prompt on the active
  *               session; it lands at the next model step boundary, or becomes a
  *               follow-up if the turn is stuck inside one long tool call.
- *   dsh      -> `--profile acp` (verified 0.2.1-rc.2): standard ACP v1, with
+ *   dsh      -> `--profile acp` (verified 0.4.0-rc.1): standard ACP v1, with
  *               sessionCapabilities close/list/resume and no advertised steer
  *               method. One prompt may be in flight, so steering is explicitly
  *               unsupported while follow-up works. session/new returns model
@@ -55,7 +55,7 @@
  * already running — only change what the agent does next.
  */
 
-import { ADAPTERS, buildReadonlySettings, dshEffortToken, dshPermissionMode, type AgentId, type Effort, type Mode } from "../adapters.ts";
+import { ADAPTERS, buildReadonlySettings, dshEffortCandidates, dshPermissionMode, type AgentId, type Effort, type Mode } from "../adapters.ts";
 import { dshOverlayPath, prepareDshLaunch, type DshProfile } from "../dsh-launch.ts";
 import { formatCandidateList, resolveModel, type ModelChoice } from "../model-resolve.ts";
 import type { SessionDriver } from "./base.ts";
@@ -314,20 +314,36 @@ export const SESSION_DRIVERS: Partial<Record<AgentId, () => SessionDriver>> = {
 					advertised = updated.configOptions as AcpConfigOption[];
 				}
 				if (effort) {
-					const token = dshEffortToken(effort);
+					// Resolve against the POST-MODEL-SET vocabulary: dsh replaces
+					// reasoning_effort options when the model changes. Never send ""
+					// (Provider default can think) and never guess an unadvertised token.
 					const offered = advertisedConfigValues(advertised, "reasoning_effort");
-					if (!offered.includes(token)) {
+					const candidates = dshEffortCandidates(effort);
+					const token = candidates.find((candidate) => offered.includes(candidate));
+					if (!token) {
 						throw new Error(
-							`dsh does not offer reasoning effort "${token}" for this session: ` +
-								(offered.length > 0 ? `session/new advertised ${offered.join(", ")}.` : "session/new advertised no reasoning_effort option.") +
+							`dsh does not offer reasoning effort "${effort}" for this session (candidates tried: ${candidates.join(", ")}): ` +
+								(offered.length > 0 ? `the selected model advertised ${offered.join(", ")}.` : "the selected model advertised no reasoning_effort values.") +
 								" The request is refused rather than downgraded, and the session was not started.",
 						);
 					}
-					await call(ACP_METHODS.sessionSetConfigOption, {
+					const updatedEffort = await call(ACP_METHODS.sessionSetConfigOption, {
 						sessionId,
 						configId: "reasoning_effort",
 						value: token,
 					});
+					if (!Array.isArray(updatedEffort?.configOptions)) {
+						throw new Error("dsh session/set_config_option reasoning_effort returned no configOptions");
+					}
+					const effortOption = (updatedEffort.configOptions as AcpConfigOption[]).find(
+						(entry) => entry && typeof entry === "object" && (entry.id === "reasoning_effort" || entry.configId === "reasoning_effort"),
+					);
+					if (!effortOption || effortOption.currentValue !== token) {
+						throw new Error(
+							`dsh session/set_config_option reasoning_effort did not apply "${token}" ` +
+								`(currentValue ${String(effortOption?.currentValue)}); the session start is refused before any prompt.`,
+						);
+					}
 				}
 			},
 		}),

@@ -79,10 +79,9 @@ export function codexSandboxMode(mode: Mode): string {
 }
 
 /**
- * dsh's normalized effort mapping. The ACP reasoning_effort selector is
- * model-dependent; these target tokens are validated against the selected
- * model's advertised vocabulary before the session publishes a prompt. Same
- * four target steps mapped from pi's scale:
+ * dsh's DeepSeek-native primary effort tokens only — not the ACP resolution
+ * rule. The ACP reasoning_effort selector is model-dependent; sessions resolve
+ * against dshEffortCandidates instead. DeepSeek-native scale:
  *   off->off  minimal->low  low->low  medium->high  high->high
  *   xhigh->max  max->max
  */
@@ -98,6 +97,27 @@ const DSH_EFFORT_TOKENS: Record<Effort, string> = {
 
 export function dshEffortToken(effort: Effort): string {
 	return DSH_EFFORT_TOKENS[effort];
+}
+
+/**
+ * Exact-first candidate tokens for dsh's ACP reasoning_effort selector, resolved
+ * against the selected model's advertised vocabulary. DeepSeek-native and pi-ai
+ * vocabularies differ (off/none/disabled vs low/medium/high, xhigh vs max), so the
+ * first candidate present in the model's list wins. "" is never a candidate:
+ * dsh spells Provider default as "", which can mean thinking enabled — never off.
+ */
+const DSH_EFFORT_CANDIDATES: Record<Effort, readonly string[]> = {
+	off: ["off", "none", "disabled"],
+	minimal: ["minimal", "low"],
+	low: ["low"],
+	medium: ["medium", "high"],
+	high: ["high"],
+	xhigh: ["xhigh", "max"],
+	max: ["max"],
+};
+
+export function dshEffortCandidates(effort: Effort): string[] {
+	return [...DSH_EFFORT_CANDIDATES[effort]];
 }
 
 /** The codex-vocabulary value dsh reads from DSH_PERMISSION_MODE. */
@@ -880,10 +900,12 @@ const qoderAdapter: Adapter = {
 // headless one-shot adapter below is retained only for the uniform adapter
 // interface and internal tests.
 //
-// Production ACP facts, verified against dsh 0.2.1-rc.2:
+// Production ACP facts, verified against dsh 0.4.0-rc.1:
 //   - `dsh --profile acp` is standard ACP v1 over stdio;
 //   - session/new advertises configOptions model and reasoning_effort;
-//   - model and effort travel via session/set_config_option;
+//   - model and effort travel via session/set_config_option; reasoning_effort
+//     resolves exact-first from dshEffortCandidates and fails closed when none
+//     is advertised (pi-ai routes advertise off/low/medium/high/xhigh);
 //   - one prompt at a time is allowed and no steer method is advertised.
 //
 // Permission modes are carried in DSH_PERMISSION_MODE:
@@ -923,7 +945,7 @@ const dshAdapter: Adapter = {
 		"dsh's own sandbox enforces the tier; " +
 		(mode === "yolo"
 			? "the driver allows permission escalations, as this tier is full access)"
-			: "the driver denies session/request_permission escalations, so the sandbox boundary fails closed)"),
+			: "the driver selects the reject_once option for session/request_permission escalations, denying that sandbox escalation so the tier boundary fails closed while the turn continues)"),
 	enforcesReadOnly: true,
 	buildDispatch({ task, mode, model, effort }) {
 		// The overlay path is a pure function of the home directory — spelling it

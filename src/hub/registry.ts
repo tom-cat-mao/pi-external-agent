@@ -15,7 +15,7 @@ import { appendFile, mkdir, readFile, readdir, stat } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import type { ExtensionAPI, SessionShutdownEvent, SessionStartEvent } from "@earendil-works/pi-coding-agent";
-import { ADAPTERS, AGENT_IDS, dshEffortToken, mergeSpawnEnv, piExtensionPolicySuffix, type AgentEvent, type AgentId, type Effort, type Mode } from "../adapters.ts";
+import { ADAPTERS, AGENT_IDS, dshEffortCandidates, mergeSpawnEnv, piExtensionPolicySuffix, type AgentEvent, type AgentId, type Effort, type Mode } from "../adapters.ts";
 import { ensureStored, extractSummary, placeholderFor } from "../artifacts.ts";
 import { keepAwakeWhileRunning } from "../keep-awake.ts";
 import {
@@ -1025,8 +1025,10 @@ export function effortForwardedOnSession(_agent: AgentId): boolean {
 export function effortSessionNote(agent: AgentId, effort: Effort): string {
 	if (agent === "dsh") {
 		return (
-			`Set inside the ACP session as session/set_config_option reasoning_effort=${dshEffortToken(effort)} after the model is selected; ` +
-			"the token must appear in the model's advertised configOptions or the session start is refused."
+			`Set inside the ACP session after model selection via session/set_config_option reasoning_effort: ` +
+			`exact-first candidate resolution sends the first candidate among [${dshEffortCandidates(effort).join(", ")}] present in the selected model's advertised configOptions; ` +
+			'never sends an unadvertised value and never substitutes "" (provider default, which can mean thinking enabled) for off; ' +
+			"if no candidate is advertised the session start fails before any prompt."
 		);
 	}
 	if (agent === "pi") {
