@@ -20,4 +20,4 @@ Remove `reasonix` from `AgentId`, `ADAPTERS`, `SESSION_DRIVERS`, one-shot effort
 
 ## Consequences
 
-Seven agents remain: `codex`, `pi`, `kimi`, `codebuddy`, `claude`, `qoder`, `dsh`. `compare` still allows up to 8 slots per batch (slot count is independent of agent catalog size). Prompt surface and matrix docs shrink by one row. Old session transcripts referencing reasonix receipts can still be parsed because the enum value remains.
+Seven agents remain: `codex`, `pi`, `kimi`, `codebuddy`, `claude`, `qoder`, `dsh`. `compare` still allows up to 8 slots per batch (slot count is independent of agent catalog size). Prompt surface and matrix docs shrink by one row. The legacy `driver-rejected-prompts` label is retained for receipt type and render compatibility; snapshots whose `agent` is the retired reasonix id are skipped by `isTaskSnapshot` and rendered as plain transcript text.

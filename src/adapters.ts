@@ -272,10 +272,10 @@ export interface Adapter {
 	enforcesReadOnly: boolean;
 	/**
 	 * The enforcement a readonly turn's receipt reports, when the target
-	 * harness is not the enforcer: claude's `dontAsk` CLI mode ("cli-mode"),
-	 * ("driver-rejected-prompts" is kept for older receipts).
-	 * Unset means the harness's own layer — a
-	 * sandbox, a tool allowlist, settings rules — is the enforcer.
+	 * harness is not the enforcer: claude's `dontAsk` CLI mode ("cli-mode").
+	 * "driver-rejected-prompts" remains in the enum as a legacy label that no
+	 * current adapter emits. Unset means the harness's own layer — a sandbox,
+	 * a tool allowlist, settings rules — is the enforcer.
 	 */
 	readonlyEnforcement?: ReadOnlyEnforcement;
 	/**

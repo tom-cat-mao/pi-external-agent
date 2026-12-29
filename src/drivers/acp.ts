@@ -248,8 +248,7 @@ export class AcpDriver extends BaseSessionDriver implements SessionDriver {
 		// (codebuddy: --permission-mode default + --settings deny rules + Bash
 		// hook), a permission request should never reach this driver at all —
 		// rule-layer denies happen silently inside codebuddy. "reject" stays as
-		// the backstop for dialects without settings enforcement, and for a
-		// tiers with a fail-closed dialect. Note that
+		// the backstop for dialects without settings enforcement. Note that
 		// rejecting a codebuddy ACP request cancels the whole turn, which is
 		// exactly why readonly moved off plan mode.
 		this.autoPermission = (this.dialect.failClosedPermissionModes ?? ["readonly"]).includes(input.mode) ? "reject" : "allow";
