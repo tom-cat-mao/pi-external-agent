@@ -21,6 +21,7 @@ import {
 	ADAPTERS,
 	AGENT_IDS,
 	EFFORT_LEVELS,
+	normalizePiExtensions,
 	type AgentId,
 } from "../adapters.ts";
 import {
@@ -269,12 +270,14 @@ export function registerHubTools(pi: ExtensionAPI): void {
 			),
 			noExtensions: Type.Optional(
 				Type.Boolean({
-					description: "pi only, write/yolo: false loads pi's configured extensions (default true).",
+					description:
+						"pi only (write/yolo): false loads pi's configured/discovered/builtin extensions (omit --no-extensions; normal way to enable web search). Default true keeps --no-extensions.",
 				}),
 			),
 			extensions: Type.Optional(
 				Type.Array(Type.String(), {
-					description: "pi only, write/yolo: explicit -e extension paths or builtin:<name> entries.",
+					description:
+						"pi only (write/yolo): explicit -e files/dirs or builtin:<name> loaded even with --no-extensions (or alongside configured ones with noExtensions:false). Local paths must exist under task cwd. Prefer noExtensions:false for normal extensions; -e is for isolated subsets.",
 				}),
 			),
 		}),
@@ -323,9 +326,17 @@ export function registerHubTools(pi: ExtensionAPI): void {
 
 			// The conflict check sees where the worker will actually run: an isolated
 			// task's own fresh worktree, which no running task can be occupying.
-			const extensions = Array.isArray(params.extensions) ? (params.extensions as string[]) : undefined;
+			const rawExtensions: unknown = params.extensions;
 			const noExtensions = typeof params.noExtensions === "boolean" ? params.noExtensions : undefined;
-			const checked = validateDispatch(agent, mode, cwd, effort, worktree?.path ?? cwd, { extensions, noExtensions });
+			const checked = validateDispatch(
+				agent,
+				mode,
+				cwd,
+				effort,
+				worktree?.path ?? cwd,
+				{ extensions: rawExtensions, noExtensions },
+				worktree ? worktree.base : cwd,
+			);
 			if (!checked.ok) {
 				meter.recordRefused(checked.reason);
 				return {
@@ -334,6 +345,7 @@ export function registerHubTools(pi: ExtensionAPI): void {
 				};
 			}
 
+			const extensions = normalizePiExtensions(rawExtensions);
 			let dispatchModel = model;
 			let requestedModel: string | undefined;
 			if (agent === "pi" && model) {
@@ -822,7 +834,7 @@ export function registerHubTools(pi: ExtensionAPI): void {
 		label: "External Agent Compare",
 		description: [
 			"Put one task to several agent CLIs in one blocking call (specs[].task overrides it per slot, with per-slot",
-			"mode/model/effort/cwd); the answers come back side by side once they settle or the timeout elapses. It never",
+			"mode/model/effort/cwd/extensions/noExtensions); answers return side by side once they settle or time out. It never",
 			"diffs, scores or ranks — judging is yours. A spec failing validation (unsupported mode or effort, write/yolo",
 			"conflict in its cwd) is recorded as a refusal while the others still run. On timeout the receipt lists the",
 			"taskIds still running: finish them with external_agent_wait or end your turn; their notifications re-invoke you.",
@@ -855,6 +867,12 @@ export function registerHubTools(pi: ExtensionAPI): void {
 						StringEnum(EFFORT_LEVELS, {
 							description: "Same semantics as external_agent_start.effort.",
 						}),
+					),
+					noExtensions: Type.Optional(
+						Type.Boolean({ description: "Same semantics as external_agent_start.noExtensions (pi only)." }),
+					),
+					extensions: Type.Optional(
+						Type.Array(Type.String(), { description: "Same semantics as external_agent_start.extensions (pi only)." }),
 					),
 				}),
 				{
@@ -973,6 +991,8 @@ export function registerHubTools(pi: ExtensionAPI): void {
 				const cwd = resolve(ctx.cwd, cwdInput);
 				const model = typeof spec.model === "string" ? spec.model : undefined;
 				const effort = isEffort(spec.effort) ? spec.effort : undefined;
+				const rawExtensions: unknown = spec.extensions;
+				const noExtensions = typeof spec.noExtensions === "boolean" ? spec.noExtensions : undefined;
 
 				// isolate is per slot: each worker gets its own checkout, so two
 				// write slots in one repository no longer collide on the cwd.
@@ -996,7 +1016,15 @@ export function registerHubTools(pi: ExtensionAPI): void {
 
 				// One refused spec must not cost the caller the others: it is recorded
 				// with its reason and the loop keeps going.
-				const checked = validateDispatch(agent, mode, cwd, effort, slotWorktree?.path ?? cwd);
+				const checked = validateDispatch(
+					agent,
+					mode,
+					cwd,
+					effort,
+					slotWorktree?.path ?? cwd,
+					{ extensions: rawExtensions, noExtensions },
+					slotWorktree ? slotWorktree.base : cwd,
+				);
 				if (!checked.ok) {
 					meter.recordRefused(checked.reason);
 					slots.push({ index, agent, reason: checked.reason, mode, cwd });
@@ -1040,7 +1068,15 @@ export function registerHubTools(pi: ExtensionAPI): void {
 					DEFAULT_WATCHDOG_MS,
 					dispatchModel,
 					effort,
-					{ ...extras, taskId: preallocatedId, worktree: slotWorktree, requestedModel, brief: slotTask },
+					{
+						...extras,
+						taskId: preallocatedId,
+						worktree: slotWorktree,
+						requestedModel,
+						brief: slotTask,
+						extensions: normalizePiExtensions(rawExtensions),
+						noExtensions,
+					},
 				);
 				if (boardFile) task.boardFile = boardFile;
 				slots.push({ index, agent, task, mode, cwd });

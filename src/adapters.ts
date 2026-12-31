@@ -191,20 +191,90 @@ export interface PiExtensionOptions {
 	noExtensions?: boolean;
 }
 
-/** `--no-extensions` stays the default; `-e` entries still load explicitly on pi. */
+const PI_NON_LOCAL_EXTENSION_PREFIXES = ["npm:", "git:", "github:", "http:", "https:", "ssh:", "builtin:"] as const;
+
+/** Matches pi's isLocalPath(): package, git, URL and builtin: sources resolve outside plain path lookup. */
+export function isPiLocalExtensionSource(entry: string): boolean {
+	const trimmed = entry.trim();
+	return !PI_NON_LOCAL_EXTENSION_PREFIXES.some((prefix) => trimmed.startsWith(prefix));
+}
+
+/** Shape/character rules for raw `extensions` entries; normalization runs only on valid input. */
+export function piExtensionEntriesError(entries: unknown): string | undefined {
+	if (entries === undefined) return undefined;
+	if (!Array.isArray(entries)) return "pi extensions must be an array of strings.";
+	for (const entry of entries) {
+		if (typeof entry !== "string") return "pi extensions entries must be strings (file/directory paths or builtin:<name>).";
+		const trimmed = entry.trim();
+		if (!trimmed) return "pi extensions entries must be non-empty strings (omit extensions or pass [] for none).";
+		if (trimmed.includes("\0")) return "pi extensions entries must not contain NUL bytes.";
+		if (/[\r\n]/.test(trimmed)) return "pi extensions entries must be single-line (no CR or LF characters).";
+	}
+	return undefined;
+}
+
+/** Trimmed, order-preserving, exact-deduped `-e` list; empty/invalid lists collapse to undefined. */
+export function normalizePiExtensions(entries: unknown): string[] | undefined {
+	if (!Array.isArray(entries)) return undefined;
+	const seen = new Set<string>();
+	const out: string[] = [];
+	for (const entry of entries) {
+		if (typeof entry !== "string") continue;
+		const trimmed = entry.trim();
+		if (!trimmed || /[\0\r\n]/.test(trimmed)) continue;
+		if (seen.has(trimmed)) continue;
+		seen.add(trimmed);
+		out.push(trimmed);
+	}
+	return out.length > 0 ? out : undefined;
+}
+
+/** True for log prefixes that name noise rather than a failure cause. */
+function isStderrNoisePrefix(line: string): boolean {
+	return /^(warning\b|warn\b|hint\b|note\b|npm warn\b|npm notice\b)/i.test(line);
+}
+
+/** Pick the most informative stderr line (prefer real error lines over warnings/hints) for a one-line summary. */
+export function piStderrErrorLine(text: string): string {
+	const lines = text
+		.split(/\r?\n/)
+		.map((line) => line.trim())
+		.filter(Boolean);
+	const errorLine = lines.find((line) => !isStderrNoisePrefix(line) && /\b(error|failed|failure|exception|fatal)\b/i.test(line));
+	const chosen = errorLine ?? lines.find((line) => !isStderrNoisePrefix(line)) ?? lines[0] ?? "";
+	return chosen.slice(0, 500);
+}
+
+/**
+ * `--no-extensions` stays the default even alongside `-e`: pi's `--no-extensions`
+ * disables discovery/configured/built-in extensions only, and explicit `-e` paths
+ * still load (pi dedupes merged paths by canonical path).
+ */
 export function piExtensionFlags(options: PiExtensionOptions = {}): string[] {
 	const flags: string[] = [];
 	if (options.noExtensions !== false) flags.push("--no-extensions");
-	for (const extension of options.extensions ?? []) flags.push("-e", extension);
+	for (const extension of normalizePiExtensions(options.extensions) ?? []) flags.push("-e", extension);
 	return flags;
 }
 
-/** Receipt fragment naming an opted-in extension setup (empty for the default). */
+/** Receipt fragment naming the active pi extension policy and `-e` entries. */
 export function piExtensionPolicySuffix(options: PiExtensionOptions = {}): string {
-	const explicit = options.extensions ?? [];
-	if (options.noExtensions !== false && explicit.length === 0) return "";
-	const scope = options.noExtensions === false ? "default pi extensions enabled (no --no-extensions)" : "--no-extensions with explicit -e";
-	return explicit.length > 0 ? `; ${scope}: ${explicit.join(", ")}` : `; ${scope}`;
+	const explicit = normalizePiExtensions(options.extensions) ?? [];
+	if (options.noExtensions !== false && explicit.length === 0) {
+		return "; --no-extensions (discovery, configured and built-in extensions off)";
+	}
+	if (options.noExtensions === false) {
+		return explicit.length > 0
+			? `; default pi extensions enabled (no --no-extensions) plus explicit -e: ${explicit.join(", ")}`
+			: "; default pi extensions enabled (no --no-extensions)";
+	}
+	return `; --no-extensions (discovery and built-in extensions off) with explicit -e: ${explicit.join(", ")}`;
+}
+
+function piToolPolicy(mode: Mode): string {
+	return mode === "readonly"
+		? "--tools read,grep,find,ls (edit/write/bash and extension tools never registered)"
+		: "full built-in tools; pi has no sandbox (write and yolo are equivalent)";
 }
 
 /**
@@ -1142,6 +1212,7 @@ const piAdapter: Adapter = {
 		followUp: true,
 		steerNote: "steer command; delivered after the current tool calls finish, before the next model call",
 	},
+	sessionPolicy: piToolPolicy,
 	enforcesReadOnly: true,
 	buildDispatch({ task, mode, model, effort, extensions, noExtensions }) {
 		const argv = ["--mode", "json", "--no-session", ...piExtensionFlags({ extensions, noExtensions })];
@@ -1154,9 +1225,7 @@ const piAdapter: Adapter = {
 			argv,
 			promptArgIndex: argv.length - 1,
 			cwdForwardedToCli: false,
-			effectivePolicy: (readOnly
-				? "--tools read,grep,find,ls (edit/write/bash never registered)"
-				: "full built-in tools; pi has no sandbox (write and yolo are equivalent)") + piExtensionPolicySuffix({ extensions, noExtensions }),
+			effectivePolicy: piToolPolicy(mode) + piExtensionPolicySuffix({ extensions, noExtensions }),
 			readOnlyEnforcement: readOnly ? "harness-enforced" : "not-applicable",
 			model: model
 				? {

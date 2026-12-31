@@ -10,8 +10,8 @@ import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { ADAPTERS, type AgentEvent } from "../src/adapters.ts";
-import { PiRpcDriver } from "../src/drivers/pi-rpc.ts";
-import type { SessionStartInput, TurnOutcome } from "../src/drivers/base.ts";
+import { PI_EXTENSION_PROMPT_TIMEOUT_MS, PiRpcDriver } from "../src/drivers/pi-rpc.ts";
+import { COMMAND_TIMEOUT_MS, type SessionStartInput, type TurnOutcome } from "../src/drivers/base.ts";
 
 const parsePi = (obj: unknown): AgentEvent | null => ADAPTERS.pi.parseEvent(JSON.stringify(obj));
 
@@ -150,6 +150,7 @@ async function runSpec(frame, spec) {
   let replied = false;
   for (const step of steps) {
     if (step.delayMs) await sleep(step.delayMs);
+    if (step.stderr) process.stderr.write(step.stderr);
     if (step.send) send(step.send);
     if (step.reply) {
       replied = true;
@@ -196,6 +197,7 @@ rl.on("line", (line) => {
 `;
 
 interface MockAction {
+	stderr?: string;
 	send?: Record<string, unknown>;
 	delayMs?: number;
 	reply?: Record<string, unknown>;
@@ -670,4 +672,119 @@ test("PiRpcDriver rejects start promptly when child exits cleanly before answeri
 		assert.ok(elapsed < 2_000, `start rejection took too long after clean child exit: ${elapsed}ms`);
 		assert.equal(outcomes.length, 0);
 	});
+});
+
+test("PiRpcDriver start failure before prompt surfaces child stderr reason and keeps spawn argv", async () => {
+	await withMockPi(
+		{
+			get_state: {
+				steps: [
+					{ stderr: 'Error: Failed to load extension "/tmp/missing.ts": Extension path does not exist: /tmp/missing.ts\n' },
+					{ exit: 1 },
+				],
+			},
+		},
+		async ({ driver }) => {
+			await assert.rejects(driver.start(START_INPUT), /Failed to load extension.*missing\.ts/);
+			assert.match(driver.stderr, /Extension path does not exist/);
+			assert.ok(driver.argv.includes("--mode"));
+		},
+	);
+});
+
+test("PiRpcDriver exit after prompt started settles failed with stderr reason once", async () => {
+	await withMockPi(
+		{
+			prompt: {
+				steps: [
+					{ send: { type: "agent_start" } },
+					{ stderr: "Error: Extension tool-name conflict: web_search already registered\n" },
+					{ exit: 1 },
+				],
+			},
+		},
+		async ({ driver, outcomes }) => {
+			await assert.rejects(driver.start(START_INPUT), /Extension tool-name conflict/);
+			await waitUntil(() => outcomes.length === 1);
+			assert.equal(outcomes.length, 1);
+			assert.equal(outcomes[0]?.status, "failed");
+			assert.match(outcomes[0]?.error ?? "", /Extension tool-name conflict/);
+		},
+	);
+});
+
+test("PiRpcDriver maps extension_error frames to non-fatal warning events", async () => {
+	await withMockPi(
+		{
+			prompt: {
+				steps: [
+					{ send: { type: "extension_error", extensionPath: "/tmp/hook.ts", event: "tool_call", error: "hook exploded" } },
+					{ send: { type: "extension_error", extensionPath: "builtin:mcp", event: "session_start", error: { detail: 1 } } },
+					{ reply: {} },
+				],
+			},
+		},
+		async ({ driver, events, outcomes }) => {
+			await driver.start(START_INPUT);
+			await waitUntil(() => events.filter((e) => e.kind === "warning").length >= 2);
+			const warns = events.filter((e) => e.kind === "warning");
+			assert.equal(warns.length, 2, JSON.stringify(events));
+			assert.match(warns[0]!.text, /hook\.ts/);
+			assert.match(warns[0]!.text, /tool_call/);
+			assert.match(warns[0]!.text, /hook exploded/);
+			assert.match(warns[1]!.text, /builtin:mcp/);
+			assert.equal(events.filter((e) => e.kind === "error").length, 0);
+			assert.equal(outcomes.length, 0, "extension_error alone must not settle a live turn as failed");
+		},
+	);
+});
+
+test("PiRpcDriver prompt RPC error wins over preceding stderr warnings", async () => {
+	await withMockPi(
+		{
+			prompt: {
+				success: false,
+				error: "No API key configured",
+				steps: [{ stderr: "Warning: benign install fallback warning\n" }],
+			},
+		},
+		async ({ driver }) => {
+			await assert.rejects(driver.start(START_INPUT), (err: unknown) => {
+				assert.ok(err instanceof Error);
+				assert.match(err.message, /No API key configured/);
+				assert.ok(!err.message.includes("Warning:"));
+				return true;
+			});
+			await waitUntil(() => driver.stderr.includes("Warning: benign install fallback warning"));
+		},
+	);
+});
+
+test("PiRpcDriver prompt command timeout widens only when extensions are enabled", async () => {
+	assert.equal(PI_EXTENSION_PROMPT_TIMEOUT_MS, 120_000);
+	const cases: Array<{ extra: Partial<SessionStartInput>; expectedMs: number }> = [
+		{ extra: {}, expectedMs: COMMAND_TIMEOUT_MS },
+		{ extra: { noExtensions: false }, expectedMs: PI_EXTENSION_PROMPT_TIMEOUT_MS },
+		{ extra: { extensions: ["/tmp/x.ts"] }, expectedMs: PI_EXTENSION_PROMPT_TIMEOUT_MS },
+	];
+
+	for (const { extra, expectedMs } of cases) {
+		const driver = new PiRpcDriver();
+		const calls: Array<[string, number | undefined]> = [];
+		Object.defineProperty(driver, "alive", { get: () => true, configurable: true });
+		(driver as any).spawnProcess = () => {};
+		(driver as any).kill = () => {};
+		(driver as any).command = async (cmd: Record<string, any>, timeoutMs?: number) => {
+			calls.push([String(cmd.type), timeoutMs]);
+			if (cmd.type === "get_state") {
+				return { success: true, data: { model: { provider: "p", id: "m" }, thinkingLevel: "off" } };
+			}
+			return { success: true, data: {} };
+		};
+
+		await driver.start({ ...START_INPUT, ...extra });
+		const promptCalls = calls.filter(([type]) => type === "prompt");
+		assert.equal(promptCalls.length, 1);
+		assert.equal(promptCalls[0]![1], expectedMs);
+	}
 });
