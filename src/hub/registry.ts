@@ -11,11 +11,29 @@
 
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
+import { existsSync } from "node:fs";
 import { appendFile, mkdir, readFile, readdir, stat } from "node:fs/promises";
-import { dirname, join, resolve } from "node:path";
+import { homedir } from "node:os";
+import { dirname, isAbsolute, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import type { ExtensionAPI, SessionShutdownEvent, SessionStartEvent } from "@earendil-works/pi-coding-agent";
-import { ADAPTERS, AGENT_IDS, dshEffortCandidates, mergeSpawnEnv, piExtensionPolicySuffix, qoderEffortArg, type AgentEvent, type AgentId, type Effort, type Mode } from "../adapters.ts";
+import {
+	ADAPTERS,
+	AGENT_IDS,
+	dshEffortCandidates,
+	isPiLocalExtensionSource,
+	mergeSpawnEnv,
+	normalizePiExtensions,
+	piExtensionEntriesError,
+	piExtensionPolicySuffix,
+	piStderrErrorLine,
+	qoderEffortArg,
+	type AgentEvent,
+	type AgentId,
+	type Effort,
+	type Mode,
+} from "../adapters.ts";
 import { ensureStored, extractSummary, placeholderFor } from "../artifacts.ts";
 import { keepAwakeWhileRunning } from "../keep-awake.ts";
 import {
@@ -920,6 +938,7 @@ function startPersistentTask(
 	const adapter = ADAPTERS[agent];
 	const driver = SESSION_DRIVERS[agent]!();
 	const requestedModel = extras.requestedModel ?? model;
+	const normalizedExtensions = normalizePiExtensions(extras.extensions);
 	const dispatch = freezeDispatchReceipt({
 		version: 1,
 		executable: adapter.bin,
@@ -937,7 +956,7 @@ function startPersistentTask(
 		requestedMode: mode,
 		effectivePolicy:
 			(adapter.sessionPolicy?.(mode) ?? `${adapter.session?.steerNote ?? "session"} (persistent session)`) +
-			(agent === "pi" ? piExtensionPolicySuffix(extras) : ""),
+			(agent === "pi" ? piExtensionPolicySuffix({ extensions: normalizedExtensions, noExtensions: extras.noExtensions }) : ""),
 		readOnlyEnforcement: sessionReadOnlyEnforcement(agent, mode),
 		model: model
 			? {
@@ -970,6 +989,29 @@ function startPersistentTask(
 	// failure is a failed dispatch, not a refusal the hub decided on).
 	recordDispatch(task);
 	task.driver = driver;
+	if (agent === "pi") {
+		const packageSources = (normalizedExtensions ?? []).filter(
+			(entry) => !isPiLocalExtensionSource(entry) && !entry.startsWith("builtin:"),
+		);
+		if (packageSources.length > 0) {
+			pushEvent(task, {
+				kind: "warning",
+				text:
+					`pi -e package/URL sources are resolved by pi at startup and may fetch packages over the network ` +
+					`(the 5s pre-prompt get_state probe is best-effort): ${packageSources.join(", ")}`,
+			});
+		}
+	}
+
+	/** Mirror live spawn argv and captured stderr into the task (bounded like one-shot stderr). */
+	const syncDriverSnapshot = (): void => {
+		if (driver.argv.length > 0) {
+			task.dispatch = freezeDispatchReceipt({ ...task.dispatch, argv: driver.argv });
+		}
+		if (driver.stderr) {
+			task.stderr = driver.stderr.slice(0, MAX_STDERR_CHARS);
+		}
+	};
 
 	driver.onEvent((event) => {
 		pushEvent(task, event);
@@ -978,27 +1020,41 @@ function startPersistentTask(
 		settlePersistentTask(task, outcome);
 	});
 	driver.onExit((code) => {
+		syncDriverSnapshot();
 		task.sessionAlive = false;
 		task.exitCode = code;
 		clearIdleReap(task);
 		if (task.state === "running") {
-			// The session died mid-turn: that is a failure, not an answer.
+			// The session died: failure, not an answer. Set a non-empty reason now
+			// because startFinalize runs synchronously before a later start rejection.
 			task.state = "failed";
 			task.endedAt = Date.now();
-			if (!task.spawnError) task.spawnError = task.stderr.trim().slice(0, 500) || undefined;
+			if (!task.spawnError) {
+				task.spawnError = piStderrErrorFallback(task.stderr, code);
+			}
 			startFinalize(task);
 		}
 		notifyFleetChanged();
 	});
 
-	driver
-		.start({ task: taskText, cwd, mode, model, effort, extensions: extras.extensions, noExtensions: extras.noExtensions })
+	const startPromise = driver.start({
+		task: taskText,
+		cwd,
+		mode,
+		model,
+		effort,
+		extensions: normalizedExtensions,
+		noExtensions: extras.noExtensions,
+	});
+	// Stdio drivers populate driver.argv synchronously inside start() before the
+	// first await; capture it now so a pre-prompt crash receipt still names argv.
+	syncDriverSnapshot();
+	startPromise
 		.then(() => {
-			// argv is only known once the driver has built it, so fill the frozen
-			// receipt copy the task holds from here.
-			task.dispatch = freezeDispatchReceipt({ ...task.dispatch, argv: driver.argv });
+			syncDriverSnapshot();
 		})
 		.catch((err) => {
+			syncDriverSnapshot();
 			// onExit or a concurrent stop may already have settled the task: never
 			// overwrite that outcome or run startFinalize a second time.
 			if (task.state === "running") {
@@ -1465,6 +1521,25 @@ export function stopTask(task: Task): boolean {
 
 type DispatchCheck = { ok: true } | { ok: false; reason: string };
 
+function piStderrErrorFallback(stderr: string, code: number | null): string {
+	return piStderrErrorLine(stderr) || `session process exited (exit code ${code ?? "unknown"})`;
+}
+
+/** Resolve a pi local `-e` source the way pi's resolvePath() does: ~ and ~/ expand, file:// converts, relative joins baseDir. */
+function resolvePiLocalExtensionPath(entry: string, baseDir: string): string {
+	let value = entry.trim();
+	if (value === "~") value = homedir();
+	else if (value.startsWith("~/")) value = join(homedir(), value.slice(2));
+	if (value.startsWith("file://")) {
+		try {
+			value = fileURLToPath(value);
+		} catch {
+			// Leave malformed file URLs to pi's own resolver.
+		}
+	}
+	return isAbsolute(value) ? value : resolve(baseDir, value);
+}
+
 /**
  * The refusal path every dispatch goes through, shared by external_agent_start
  * and external_agent_compare so both refuse identically and for the same
@@ -1487,27 +1562,47 @@ export function validateDispatch(
 	cwd: string,
 	effort: Effort | undefined,
 	conflictCwd: string = cwd,
-	piExtensions: { extensions?: string[]; noExtensions?: boolean } = {},
+	piExtensions: { extensions?: unknown; noExtensions?: boolean } = {},
+	sourceBaseCwd?: string,
 ): DispatchCheck {
 	const adapter = ADAPTERS[agent];
-	const explicitExtensions = piExtensions.extensions ?? [];
-	const touchesExtensionConfig = explicitExtensions.length > 0 || piExtensions.noExtensions !== undefined;
+	const explicitExtensions = normalizePiExtensions(piExtensions.extensions) ?? [];
+	const rawHasExtensions = Array.isArray(piExtensions.extensions)
+		? piExtensions.extensions.length > 0
+		: piExtensions.extensions !== undefined;
+	const touchesExtensionConfig = rawHasExtensions || piExtensions.noExtensions !== undefined;
 	if (touchesExtensionConfig && agent !== "pi") {
 		return { ok: false, reason: `extensions and noExtensions are pi-only options (requested agent "${agent}").` };
 	}
 	if (agent === "pi") {
-		for (const entry of explicitExtensions) {
-			if (typeof entry !== "string" || !entry.trim() || entry.includes("\0")) {
-				return { ok: false, reason: "pi extensions entries must be non-empty paths or builtin:<name> strings without NUL bytes." };
-			}
-		}
+		const entryError = piExtensionEntriesError(piExtensions.extensions);
+		if (entryError) return { ok: false, reason: entryError };
 		if (mode === "readonly" && (piExtensions.noExtensions === false || explicitExtensions.length > 0)) {
 			return {
 				ok: false,
 				reason:
-					"pi readonly pins --tools read,grep,find,ls, which filters out extension tools; " +
-					"extensions and noExtensions:false would not make them usable. Use mode 'write' (or 'yolo') for pi with extensions.",
+					"pi readonly cannot enable extensions: extension code runs unsandboxed at load and in hooks, and extension tools can shadow allowlisted names (e.g. 'read') even under --tools read,grep,find,ls. " +
+					"Use write/yolo knowing pi is unsandboxed, or agent 'qoder' in readonly for harness-pinned Read,Grep,Glob,WebSearch,WebFetch.",
 			};
+		}
+		// Pi resolves relative -e paths against childCwd (= conflictCwd). Isolated
+		// worktrees do not exist yet during validateDispatch, so relative paths are
+		// preflight-checked against the source repo root (worktree.base), not a task
+		// subdirectory cwd and not the nonexistent planned worktree directory.
+		const childCwd = conflictCwd;
+		const localCheckBase = sourceBaseCwd ?? (existsSync(childCwd) ? childCwd : cwd);
+		for (const entry of explicitExtensions) {
+			if (!isPiLocalExtensionSource(entry)) continue;
+			const resolved = resolvePiLocalExtensionPath(entry, localCheckBase);
+			if (!existsSync(resolved)) {
+				return {
+					ok: false,
+					reason:
+						`pi extension path does not exist: ${entry} (checked at ${resolved} against ${localCheckBase}` +
+						(localCheckBase !== childCwd ? `; pi resolves relative entries against child cwd ${childCwd}` : "") +
+						`). Pass an existing file/directory (include the extension filename such as .ts) or builtin:<name>; prefer absolute paths.`,
+				};
+			}
 		}
 	}
 

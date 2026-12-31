@@ -8,8 +8,11 @@
  * after startup; `agent_settled` is the settle signal (present since pi 0.80.4).
  */
 
-import { ADAPTERS, piExtensionFlags, type AgentEvent } from "../adapters.ts";
+import { ADAPTERS, piExtensionFlags, piStderrErrorLine, type AgentEvent } from "../adapters.ts";
 import { COMMAND_TIMEOUT_MS, StdioProcess, type SessionDriver, type SessionStartInput, type SteerResult, type TurnOutcome } from "./base.ts";
+
+/** Prompt response budget once extensions are enabled: package/extension startup can queue prompt on stdin. */
+export const PI_EXTENSION_PROMPT_TIMEOUT_MS = 120_000;
 
 // ---------------------------------------------------------------------------
 // pi --mode rpc
@@ -96,7 +99,11 @@ export class PiRpcDriver extends StdioProcess implements SessionDriver {
 			});
 		}
 		if (!this.alive || this.cancelRequested) {
-			throw new Error(this.spawnError ?? "pi rpc session closed before the prompt could be sent");
+			throw new Error(
+				this.cancelRequested
+					? this.spawnError ?? "pi rpc session cancelled before the prompt could be sent"
+					: this.processExitError("pi rpc session closed before the prompt could be sent"),
+			);
 		}
 
 		// Arm turn state BEFORE sending prompt: stdout lines in one chunk are
@@ -107,13 +114,17 @@ export class PiRpcDriver extends StdioProcess implements SessionDriver {
 		this.lastErrorMessage = undefined;
 		this.markActive();
 		const runSeqBefore = this.runSeq;
-		const res = await this.command({ type: "prompt", message: input.task });
+		const extensionsEnabled = input.noExtensions === false || (input.extensions?.length ?? 0) > 0;
+		const res = await this.command(
+			{ type: "prompt", message: input.task },
+			extensionsEnabled ? PI_EXTENSION_PROMPT_TIMEOUT_MS : COMMAND_TIMEOUT_MS,
+		);
 		if (!res.success || res.data?.disposition === "handled") {
 			// Preflight failed (or prompt was handled without a run): no run started,
 			// so deactivate locally and let the caller report the failure once.
 			if (this.runSeq === runSeqBefore) this.active = false;
 			if (!res.success) {
-				throw new Error(`pi rpc rejected the prompt: ${res.error ?? this.spawnError ?? "unknown error"}`);
+				throw new Error(`pi rpc rejected the prompt: ${res.error ?? this.processExitError("unknown error")}`);
 			}
 			throw new Error("pi rpc handled the prompt as a command/input-hook without running a model turn");
 		}
@@ -223,15 +234,21 @@ export class PiRpcDriver extends StdioProcess implements SessionDriver {
 		}
 	}
 
+	/** Prefer spawnError, then the most informative stderr line (skipping warnings/hints), over generic exit strings. */
+	private processExitError(fallback: string): string {
+		if (this.spawnError) return this.spawnError;
+		return piStderrErrorLine(this.stderr) || fallback;
+	}
+
 	protected override onProcessExit(): void {
 		for (const [id, waiter] of this.waiters) {
 			clearTimeout(waiter.timer);
-			waiter.resolve({ success: false, error: this.spawnError ?? "session process exited" });
+			waiter.resolve({ success: false, error: this.processExitError("session process exited") });
 			this.waiters.delete(id);
 		}
 		this.compacting = false;
 		// An exit mid-turn is a failure, not an answer.
-		this.settle({ status: "failed", error: this.spawnError ?? "pi rpc process exited before the turn ended" });
+		this.settle({ status: "failed", error: this.processExitError("pi rpc process exited before the turn ended") });
 	}
 
 	protected handleLine(line: string): void {
@@ -243,8 +260,9 @@ export class PiRpcDriver extends StdioProcess implements SessionDriver {
 		}
 		if (!obj || typeof obj !== "object") return;
 
-		// --no-extensions is the default; when extensions are enabled, answer dialog
-		// requests cancelled immediately so an extension cannot block forever on one.
+		// Once RPC reads stdin, answer dialog methods cancelled immediately. Dialogs
+		// raised during session_start run before pi attaches stdin (earendil-works/pi#12147),
+		// so cancellation cannot reach those.
 		if (obj.type === "extension_ui_request") {
 			if (
 				typeof obj.id === "string" &&
@@ -252,6 +270,27 @@ export class PiRpcDriver extends StdioProcess implements SessionDriver {
 			) {
 				this.writeLine({ type: "extension_ui_response", id: obj.id, cancelled: true });
 			}
+			return;
+		}
+
+		if (obj.type === "extension_error") {
+			// Extension hook/event errors are non-fatal to the turn in pi; surface them
+			// as warnings rather than letting the driver drop them silently.
+			const extensionPath = typeof obj.extensionPath === "string" && obj.extensionPath ? obj.extensionPath : "(unknown extension)";
+			const eventName = typeof obj.event === "string" && obj.event ? ` ${obj.event}` : "";
+			const detail =
+				typeof obj.error === "string"
+					? obj.error
+					: obj.error === undefined
+						? "unknown error"
+						: (() => {
+								try {
+									return JSON.stringify(obj.error);
+								} catch {
+									return String(obj.error);
+								}
+							})();
+			this.emitEvent({ kind: "warning", text: `pi extension_error (${extensionPath}${eventName}): ${detail}` });
 			return;
 		}
 
