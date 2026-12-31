@@ -1,5 +1,5 @@
 // src/index.ts
-import { fileURLToPath as fileURLToPath3 } from "node:url";
+import { fileURLToPath as fileURLToPath4 } from "node:url";
 
 // src/adapters.ts
 import { fileURLToPath } from "node:url";
@@ -262,17 +262,64 @@ function dshPermissionMode(mode) {
   return mode === "readonly" ? "read-only" : mode === "write" ? "workspace-write" : "danger-full-access";
 }
 var DSH_ONESHOT_EFFORT_REFUSAL = "dsh forwards reasoning effort only inside an ACP session (session/set_config_option reasoning_effort); its one-shot headless profile has no effort knob, so the request is refused rather than dropped. Drop the effort parameter, or run dsh over its persistent session.";
+var PI_NON_LOCAL_EXTENSION_PREFIXES = ["npm:", "git:", "github:", "http:", "https:", "ssh:", "builtin:"];
+function isPiLocalExtensionSource(entry) {
+  const trimmed = entry.trim();
+  return !PI_NON_LOCAL_EXTENSION_PREFIXES.some((prefix) => trimmed.startsWith(prefix));
+}
+function piExtensionEntriesError(entries) {
+  if (entries === void 0) return void 0;
+  if (!Array.isArray(entries)) return "pi extensions must be an array of strings.";
+  for (const entry of entries) {
+    if (typeof entry !== "string") return "pi extensions entries must be strings (file/directory paths or builtin:<name>).";
+    const trimmed = entry.trim();
+    if (!trimmed) return "pi extensions entries must be non-empty strings (omit extensions or pass [] for none).";
+    if (trimmed.includes("\0")) return "pi extensions entries must not contain NUL bytes.";
+    if (/[\r\n]/.test(trimmed)) return "pi extensions entries must be single-line (no CR or LF characters).";
+  }
+  return void 0;
+}
+function normalizePiExtensions(entries) {
+  if (!Array.isArray(entries)) return void 0;
+  const seen = /* @__PURE__ */ new Set();
+  const out = [];
+  for (const entry of entries) {
+    if (typeof entry !== "string") continue;
+    const trimmed = entry.trim();
+    if (!trimmed || /[\0\r\n]/.test(trimmed)) continue;
+    if (seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+  }
+  return out.length > 0 ? out : void 0;
+}
+function isStderrNoisePrefix(line) {
+  return /^(warning\b|warn\b|hint\b|note\b|npm warn\b|npm notice\b)/i.test(line);
+}
+function piStderrErrorLine(text) {
+  const lines = text.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  const errorLine = lines.find((line) => !isStderrNoisePrefix(line) && /\b(error|failed|failure|exception|fatal)\b/i.test(line));
+  const chosen = errorLine ?? lines.find((line) => !isStderrNoisePrefix(line)) ?? lines[0] ?? "";
+  return chosen.slice(0, 500);
+}
 function piExtensionFlags(options = {}) {
   const flags = [];
   if (options.noExtensions !== false) flags.push("--no-extensions");
-  for (const extension of options.extensions ?? []) flags.push("-e", extension);
+  for (const extension of normalizePiExtensions(options.extensions) ?? []) flags.push("-e", extension);
   return flags;
 }
 function piExtensionPolicySuffix(options = {}) {
-  const explicit = options.extensions ?? [];
-  if (options.noExtensions !== false && explicit.length === 0) return "";
-  const scope = options.noExtensions === false ? "default pi extensions enabled (no --no-extensions)" : "--no-extensions with explicit -e";
-  return explicit.length > 0 ? `; ${scope}: ${explicit.join(", ")}` : `; ${scope}`;
+  const explicit = normalizePiExtensions(options.extensions) ?? [];
+  if (options.noExtensions !== false && explicit.length === 0) {
+    return "; --no-extensions (discovery, configured and built-in extensions off)";
+  }
+  if (options.noExtensions === false) {
+    return explicit.length > 0 ? `; default pi extensions enabled (no --no-extensions) plus explicit -e: ${explicit.join(", ")}` : "; default pi extensions enabled (no --no-extensions)";
+  }
+  return `; --no-extensions (discovery and built-in extensions off) with explicit -e: ${explicit.join(", ")}`;
+}
+function piToolPolicy(mode) {
+  return mode === "readonly" ? "--tools read,grep,find,ls (edit/write/bash and extension tools never registered)" : "full built-in tools; pi has no sandbox (write and yolo are equivalent)";
 }
 var READ_ONLY_ENFORCEMENTS = [
   "harness-enforced",
@@ -764,6 +811,7 @@ var piAdapter = {
     followUp: true,
     steerNote: "steer command; delivered after the current tool calls finish, before the next model call"
   },
+  sessionPolicy: piToolPolicy,
   enforcesReadOnly: true,
   buildDispatch({ task, mode, model, effort, extensions, noExtensions }) {
     const argv = ["--mode", "json", "--no-session", ...piExtensionFlags({ extensions, noExtensions })];
@@ -776,7 +824,7 @@ var piAdapter = {
       argv,
       promptArgIndex: argv.length - 1,
       cwdForwardedToCli: false,
-      effectivePolicy: (readOnly ? "--tools read,grep,find,ls (edit/write/bash never registered)" : "full built-in tools; pi has no sandbox (write and yolo are equivalent)") + piExtensionPolicySuffix({ extensions, noExtensions }),
+      effectivePolicy: piToolPolicy(mode) + piExtensionPolicySuffix({ extensions, noExtensions }),
       readOnlyEnforcement: readOnly ? "harness-enforced" : "not-applicable",
       model: model ? {
         requested: model,
@@ -1374,8 +1422,11 @@ function fitDisplay(text, width) {
 // src/hub/registry.ts
 import { execFile, spawn as spawn3 } from "node:child_process";
 import { createHash as createHash2 } from "node:crypto";
+import { existsSync } from "node:fs";
 import { appendFile, mkdir as mkdir2, readFile as readFile2, readdir, stat } from "node:fs/promises";
-import { dirname, join as join2, resolve } from "node:path";
+import { homedir as homedir2 } from "node:os";
+import { dirname, isAbsolute, join as join2, resolve } from "node:path";
+import { fileURLToPath as fileURLToPath2 } from "node:url";
 import { promisify } from "node:util";
 
 // src/artifacts.ts
@@ -1935,6 +1986,7 @@ var BaseSessionDriver = class extends JsonRpcConnection {
 };
 
 // src/drivers/pi-rpc.ts
+var PI_EXTENSION_PROMPT_TIMEOUT_MS = 12e4;
 function contextTokensOf(usage) {
   if (!usage || typeof usage !== "object") return void 0;
   if (typeof usage.totalTokens === "number" && usage.totalTokens > 0) return usage.totalTokens;
@@ -1992,18 +2044,24 @@ var PiRpcDriver = class extends StdioProcess {
       });
     }
     if (!this.alive || this.cancelRequested) {
-      throw new Error(this.spawnError ?? "pi rpc session closed before the prompt could be sent");
+      throw new Error(
+        this.cancelRequested ? this.spawnError ?? "pi rpc session cancelled before the prompt could be sent" : this.processExitError("pi rpc session closed before the prompt could be sent")
+      );
     }
     this.cancelRequested = false;
     this.lastStopReason = void 0;
     this.lastErrorMessage = void 0;
     this.markActive();
     const runSeqBefore = this.runSeq;
-    const res = await this.command({ type: "prompt", message: input.task });
+    const extensionsEnabled = input.noExtensions === false || (input.extensions?.length ?? 0) > 0;
+    const res = await this.command(
+      { type: "prompt", message: input.task },
+      extensionsEnabled ? PI_EXTENSION_PROMPT_TIMEOUT_MS : COMMAND_TIMEOUT_MS
+    );
     if (!res.success || res.data?.disposition === "handled") {
       if (this.runSeq === runSeqBefore) this.active = false;
       if (!res.success) {
-        throw new Error(`pi rpc rejected the prompt: ${res.error ?? this.spawnError ?? "unknown error"}`);
+        throw new Error(`pi rpc rejected the prompt: ${res.error ?? this.processExitError("unknown error")}`);
       }
       throw new Error("pi rpc handled the prompt as a command/input-hook without running a model turn");
     }
@@ -2092,14 +2150,19 @@ var PiRpcDriver = class extends StdioProcess {
       if (tokens !== void 0) this.contextTokensSeen = tokens;
     }
   }
+  /** Prefer spawnError, then the most informative stderr line (skipping warnings/hints), over generic exit strings. */
+  processExitError(fallback) {
+    if (this.spawnError) return this.spawnError;
+    return piStderrErrorLine(this.stderr) || fallback;
+  }
   onProcessExit() {
     for (const [id, waiter] of this.waiters) {
       clearTimeout(waiter.timer);
-      waiter.resolve({ success: false, error: this.spawnError ?? "session process exited" });
+      waiter.resolve({ success: false, error: this.processExitError("session process exited") });
       this.waiters.delete(id);
     }
     this.compacting = false;
-    this.settle({ status: "failed", error: this.spawnError ?? "pi rpc process exited before the turn ended" });
+    this.settle({ status: "failed", error: this.processExitError("pi rpc process exited before the turn ended") });
   }
   handleLine(line) {
     let obj;
@@ -2113,6 +2176,19 @@ var PiRpcDriver = class extends StdioProcess {
       if (typeof obj.id === "string" && (obj.method === "select" || obj.method === "confirm" || obj.method === "input" || obj.method === "editor")) {
         this.writeLine({ type: "extension_ui_response", id: obj.id, cancelled: true });
       }
+      return;
+    }
+    if (obj.type === "extension_error") {
+      const extensionPath = typeof obj.extensionPath === "string" && obj.extensionPath ? obj.extensionPath : "(unknown extension)";
+      const eventName = typeof obj.event === "string" && obj.event ? ` ${obj.event}` : "";
+      const detail = typeof obj.error === "string" ? obj.error : obj.error === void 0 ? "unknown error" : (() => {
+        try {
+          return JSON.stringify(obj.error);
+        } catch {
+          return String(obj.error);
+        }
+      })();
+      this.emitEvent({ kind: "warning", text: `pi extension_error (${extensionPath}${eventName}): ${detail}` });
       return;
     }
     if (obj.type === "response") {
@@ -4662,6 +4738,7 @@ function startPersistentTask(agent, taskText, cwd, mode, notify, watchdogMs, mod
   const adapter = ADAPTERS[agent];
   const driver = SESSION_DRIVERS[agent]();
   const requestedModel = extras.requestedModel ?? model;
+  const normalizedExtensions = normalizePiExtensions(extras.extensions);
   const dispatch = freezeDispatchReceipt({
     version: 1,
     executable: adapter.bin,
@@ -4677,7 +4754,7 @@ function startPersistentTask(agent, taskText, cwd, mode, notify, watchdogMs, mod
     agent,
     provider: adapter.provider,
     requestedMode: mode,
-    effectivePolicy: (adapter.sessionPolicy?.(mode) ?? `${adapter.session?.steerNote ?? "session"} (persistent session)`) + (agent === "pi" ? piExtensionPolicySuffix(extras) : ""),
+    effectivePolicy: (adapter.sessionPolicy?.(mode) ?? `${adapter.session?.steerNote ?? "session"} (persistent session)`) + (agent === "pi" ? piExtensionPolicySuffix({ extensions: normalizedExtensions, noExtensions: extras.noExtensions }) : ""),
     readOnlyEnforcement: sessionReadOnlyEnforcement(agent, mode),
     model: model ? {
       requested: requestedModel,
@@ -4700,6 +4777,25 @@ function startPersistentTask(agent, taskText, cwd, mode, notify, watchdogMs, mod
   applyExtras(task, extras);
   recordDispatch(task);
   task.driver = driver;
+  if (agent === "pi") {
+    const packageSources = (normalizedExtensions ?? []).filter(
+      (entry) => !isPiLocalExtensionSource(entry) && !entry.startsWith("builtin:")
+    );
+    if (packageSources.length > 0) {
+      pushEvent(task, {
+        kind: "warning",
+        text: `pi -e package/URL sources are resolved by pi at startup and may fetch packages over the network (the 5s pre-prompt get_state probe is best-effort): ${packageSources.join(", ")}`
+      });
+    }
+  }
+  const syncDriverSnapshot = () => {
+    if (driver.argv.length > 0) {
+      task.dispatch = freezeDispatchReceipt({ ...task.dispatch, argv: driver.argv });
+    }
+    if (driver.stderr) {
+      task.stderr = driver.stderr.slice(0, MAX_STDERR_CHARS);
+    }
+  };
   driver.onEvent((event) => {
     pushEvent(task, event);
   });
@@ -4707,20 +4803,34 @@ function startPersistentTask(agent, taskText, cwd, mode, notify, watchdogMs, mod
     settlePersistentTask(task, outcome);
   });
   driver.onExit((code) => {
+    syncDriverSnapshot();
     task.sessionAlive = false;
     task.exitCode = code;
     clearIdleReap(task);
     if (task.state === "running") {
       task.state = "failed";
       task.endedAt = Date.now();
-      if (!task.spawnError) task.spawnError = task.stderr.trim().slice(0, 500) || void 0;
+      if (!task.spawnError) {
+        task.spawnError = piStderrErrorFallback(task.stderr, code);
+      }
       startFinalize(task);
     }
     notifyFleetChanged();
   });
-  driver.start({ task: taskText, cwd, mode, model, effort, extensions: extras.extensions, noExtensions: extras.noExtensions }).then(() => {
-    task.dispatch = freezeDispatchReceipt({ ...task.dispatch, argv: driver.argv });
+  const startPromise = driver.start({
+    task: taskText,
+    cwd,
+    mode,
+    model,
+    effort,
+    extensions: normalizedExtensions,
+    noExtensions: extras.noExtensions
+  });
+  syncDriverSnapshot();
+  startPromise.then(() => {
+    syncDriverSnapshot();
   }).catch((err) => {
+    syncDriverSnapshot();
     if (task.state === "running") {
       task.state = "failed";
       task.endedAt = Date.now();
@@ -5040,24 +5150,49 @@ function stopTask(task) {
   notifyFleetChanged();
   return true;
 }
-function validateDispatch(agent, mode, cwd, effort, conflictCwd = cwd, piExtensions = {}) {
+function piStderrErrorFallback(stderr, code) {
+  return piStderrErrorLine(stderr) || `session process exited (exit code ${code ?? "unknown"})`;
+}
+function resolvePiLocalExtensionPath(entry, baseDir) {
+  let value = entry.trim();
+  if (value === "~") value = homedir2();
+  else if (value.startsWith("~/")) value = join2(homedir2(), value.slice(2));
+  if (value.startsWith("file://")) {
+    try {
+      value = fileURLToPath2(value);
+    } catch {
+    }
+  }
+  return isAbsolute(value) ? value : resolve(baseDir, value);
+}
+function validateDispatch(agent, mode, cwd, effort, conflictCwd = cwd, piExtensions = {}, sourceBaseCwd) {
   const adapter = ADAPTERS[agent];
-  const explicitExtensions = piExtensions.extensions ?? [];
-  const touchesExtensionConfig = explicitExtensions.length > 0 || piExtensions.noExtensions !== void 0;
+  const explicitExtensions = normalizePiExtensions(piExtensions.extensions) ?? [];
+  const rawHasExtensions = Array.isArray(piExtensions.extensions) ? piExtensions.extensions.length > 0 : piExtensions.extensions !== void 0;
+  const touchesExtensionConfig = rawHasExtensions || piExtensions.noExtensions !== void 0;
   if (touchesExtensionConfig && agent !== "pi") {
     return { ok: false, reason: `extensions and noExtensions are pi-only options (requested agent "${agent}").` };
   }
   if (agent === "pi") {
-    for (const entry of explicitExtensions) {
-      if (typeof entry !== "string" || !entry.trim() || entry.includes("\0")) {
-        return { ok: false, reason: "pi extensions entries must be non-empty paths or builtin:<name> strings without NUL bytes." };
-      }
-    }
+    const entryError = piExtensionEntriesError(piExtensions.extensions);
+    if (entryError) return { ok: false, reason: entryError };
     if (mode === "readonly" && (piExtensions.noExtensions === false || explicitExtensions.length > 0)) {
       return {
         ok: false,
-        reason: "pi readonly pins --tools read,grep,find,ls, which filters out extension tools; extensions and noExtensions:false would not make them usable. Use mode 'write' (or 'yolo') for pi with extensions."
+        reason: "pi readonly cannot enable extensions: extension code runs unsandboxed at load and in hooks, and extension tools can shadow allowlisted names (e.g. 'read') even under --tools read,grep,find,ls. Use write/yolo knowing pi is unsandboxed, or agent 'qoder' in readonly for harness-pinned Read,Grep,Glob,WebSearch,WebFetch."
       };
+    }
+    const childCwd = conflictCwd;
+    const localCheckBase = sourceBaseCwd ?? (existsSync(childCwd) ? childCwd : cwd);
+    for (const entry of explicitExtensions) {
+      if (!isPiLocalExtensionSource(entry)) continue;
+      const resolved = resolvePiLocalExtensionPath(entry, localCheckBase);
+      if (!existsSync(resolved)) {
+        return {
+          ok: false,
+          reason: `pi extension path does not exist: ${entry} (checked at ${resolved} against ${localCheckBase}` + (localCheckBase !== childCwd ? `; pi resolves relative entries against child cwd ${childCwd}` : "") + `). Pass an existing file/directory (include the extension filename such as .ts) or builtin:<name>; prefer absolute paths.`
+        };
+      }
     }
   }
   const minMode = adapter.minMode ?? "readonly";
@@ -5683,7 +5818,7 @@ function createFleetUi(options = {}) {
 }
 
 // src/hub/tools.ts
-import { homedir as homedir4 } from "node:os";
+import { homedir as homedir5 } from "node:os";
 import { join as join4, resolve as resolve3 } from "node:path";
 import { StringEnum } from "@earendil-works/pi-ai";
 import { Text } from "@earendil-works/pi-tui";
@@ -5691,21 +5826,21 @@ import { Type } from "typebox";
 
 // src/templates.ts
 import { readFile as readFile3 } from "node:fs/promises";
-import { homedir as homedir2 } from "node:os";
+import { homedir as homedir3 } from "node:os";
 import path2 from "node:path";
-import { fileURLToPath as fileURLToPath2 } from "node:url";
+import { fileURLToPath as fileURLToPath3 } from "node:url";
 var TASK_PLACEHOLDER = "{{TASK}}";
 var SAFE_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 var PROJECT_REL = path2.join(".pi", "external-agent", "templates");
 var USER_REL = path2.join(".pi", "agent", "external-agent", "templates");
-var BUILTIN_DIR = path2.join(path2.dirname(fileURLToPath2(import.meta.url)), "..", "templates");
+var BUILTIN_DIR = path2.join(path2.dirname(fileURLToPath3(import.meta.url)), "..", "templates");
 function candidates(name, dirs) {
   const file = `${name}.md`;
   const found = [];
   if (dirs.projectDir) {
     found.push({ source: "project", file: path2.join(dirs.projectDir, PROJECT_REL, file) });
   }
-  found.push({ source: "user", file: path2.join(dirs.homeDir ?? homedir2(), USER_REL, file) });
+  found.push({ source: "user", file: path2.join(dirs.homeDir ?? homedir3(), USER_REL, file) });
   found.push({ source: "builtin", file: path2.join(dirs.builtinDir ?? BUILTIN_DIR, file) });
   return found;
 }
@@ -5792,7 +5927,7 @@ function unquote(value) {
 
 // src/hub/reporting.ts
 import { createHash as createHash3 } from "node:crypto";
-import { homedir as homedir3 } from "node:os";
+import { homedir as homedir4 } from "node:os";
 import { join as join3, resolve as resolve2 } from "node:path";
 import { keyHint } from "@earendil-works/pi-coding-agent";
 var LAZY_ACTIVATION_NOTICE = `Tools ${LAZY_TOOL_NAMES.join(", ")} are now active.`;
@@ -5945,7 +6080,7 @@ function receiptFromStartArgs(args, fallbackCwd) {
   const watchdogMs = typeof args.watchdog === "number" && Number.isFinite(args.watchdog) ? Math.max(0, args.watchdog) * 6e4 : DEFAULT_WATCHDOG_MS;
   const model = typeof args.model === "string" ? args.model : void 0;
   const effort = isEffort(args.effort) ? args.effort : void 0;
-  const extensions = Array.isArray(args.extensions) && args.extensions.every((entry) => typeof entry === "string") ? args.extensions : void 0;
+  const extensions = Array.isArray(args.extensions) && args.extensions.every((entry) => typeof entry === "string") ? normalizePiExtensions(args.extensions) : void 0;
   const noExtensions = typeof args.noExtensions === "boolean" ? args.noExtensions : void 0;
   if (hasSessionDriver(agent)) {
     const driver = SESSION_DRIVERS[agent]();
@@ -6128,7 +6263,7 @@ async function relayEnvelope(source, target, purpose, excerpt2) {
     "anchors:",
     ...anchors.length > 0 ? anchors.map((anchor) => `- ${anchor}`) : ["none"]
   ].join("\n");
-  const loaded = await loadTemplate("relay-envelope", { projectDir: target.cwd, homeDir: homedir3() });
+  const loaded = await loadTemplate("relay-envelope", { projectDir: target.cwd, homeDir: homedir4() });
   return { text: applyTemplate(loaded.body, message), anchors };
 }
 async function relayAnswerToTask(params) {
@@ -6352,12 +6487,12 @@ function registerHubTools(pi) {
       ),
       noExtensions: Type.Optional(
         Type.Boolean({
-          description: "pi only, write/yolo: false loads pi's configured extensions (default true)."
+          description: "pi only (write/yolo): false loads pi's configured/discovered/builtin extensions (omit --no-extensions; normal way to enable web search). Default true keeps --no-extensions."
         })
       ),
       extensions: Type.Optional(
         Type.Array(Type.String(), {
-          description: "pi only, write/yolo: explicit -e extension paths or builtin:<name> entries."
+          description: "pi only (write/yolo): explicit -e files/dirs or builtin:<name> loaded even with --no-extensions (or alongside configured ones with noExtensions:false). Local paths must exist under task cwd. Prefer noExtensions:false for normal extensions; -e is for isolated subsets."
         })
       )
     }),
@@ -6392,9 +6527,17 @@ function registerHubTools(pi) {
           base: top.toplevel
         };
       }
-      const extensions = Array.isArray(params.extensions) ? params.extensions : void 0;
+      const rawExtensions = params.extensions;
       const noExtensions = typeof params.noExtensions === "boolean" ? params.noExtensions : void 0;
-      const checked = validateDispatch(agent, mode, cwd, effort, worktree?.path ?? cwd, { extensions, noExtensions });
+      const checked = validateDispatch(
+        agent,
+        mode,
+        cwd,
+        effort,
+        worktree?.path ?? cwd,
+        { extensions: rawExtensions, noExtensions },
+        worktree ? worktree.base : cwd
+      );
       if (!checked.ok) {
         meter.recordRefused(checked.reason);
         return {
@@ -6402,6 +6545,7 @@ function registerHubTools(pi) {
           details: { refused: true }
         };
       }
+      const extensions = normalizePiExtensions(rawExtensions);
       let dispatchModel = model;
       let requestedModel;
       if (agent === "pi" && model) {
@@ -6425,7 +6569,7 @@ function registerHubTools(pi) {
       if (typeof params.template === "string" && params.template) {
         let loaded;
         try {
-          loaded = await loadTemplate(params.template, { projectDir: cwd, homeDir: homedir4() });
+          loaded = await loadTemplate(params.template, { projectDir: cwd, homeDir: homedir5() });
         } catch (err) {
           meter.recordRefused("template-not-found");
           return {
@@ -6806,7 +6950,7 @@ ${lines.join("\n")}${await inventorySuffix()}` }],
     label: "External Agent Compare",
     description: [
       "Put one task to several agent CLIs in one blocking call (specs[].task overrides it per slot, with per-slot",
-      "mode/model/effort/cwd); the answers come back side by side once they settle or the timeout elapses. It never",
+      "mode/model/effort/cwd/extensions/noExtensions); answers return side by side once they settle or time out. It never",
       "diffs, scores or ranks \u2014 judging is yours. A spec failing validation (unsupported mode or effort, write/yolo",
       "conflict in its cwd) is recorded as a refusal while the others still run. On timeout the receipt lists the",
       "taskIds still running: finish them with external_agent_wait or end your turn; their notifications re-invoke you."
@@ -6839,6 +6983,12 @@ ${lines.join("\n")}${await inventorySuffix()}` }],
             StringEnum(EFFORT_LEVELS, {
               description: "Same semantics as external_agent_start.effort."
             })
+          ),
+          noExtensions: Type.Optional(
+            Type.Boolean({ description: "Same semantics as external_agent_start.noExtensions (pi only)." })
+          ),
+          extensions: Type.Optional(
+            Type.Array(Type.String(), { description: "Same semantics as external_agent_start.extensions (pi only)." })
           )
         }),
         {
@@ -6902,7 +7052,7 @@ ${lines.join("\n")}${await inventorySuffix()}` }],
       let templateLabel;
       if (typeof params.template === "string" && params.template) {
         try {
-          const loaded = await loadTemplate(params.template, { projectDir: ctx.cwd, homeDir: homedir4() });
+          const loaded = await loadTemplate(params.template, { projectDir: ctx.cwd, homeDir: homedir5() });
           applyTemplate(loaded.body, "");
           templateBody = loaded.body;
           templateLabel = `${loaded.name}@${loaded.version}`;
@@ -6933,6 +7083,8 @@ ${lines.join("\n")}${await inventorySuffix()}` }],
         const cwd = resolve3(ctx.cwd, cwdInput);
         const model = typeof spec.model === "string" ? spec.model : void 0;
         const effort = isEffort(spec.effort) ? spec.effort : void 0;
+        const rawExtensions = spec.extensions;
+        const noExtensions = typeof spec.noExtensions === "boolean" ? spec.noExtensions : void 0;
         let slotCwd = cwd;
         let slotWorktree;
         let preallocatedId;
@@ -6950,7 +7102,15 @@ ${lines.join("\n")}${await inventorySuffix()}` }],
             base: top.toplevel
           };
         }
-        const checked = validateDispatch(agent, mode, cwd, effort, slotWorktree?.path ?? cwd);
+        const checked = validateDispatch(
+          agent,
+          mode,
+          cwd,
+          effort,
+          slotWorktree?.path ?? cwd,
+          { extensions: rawExtensions, noExtensions },
+          slotWorktree ? slotWorktree.base : cwd
+        );
         if (!checked.ok) {
           meter.recordRefused(checked.reason);
           slots.push({ index, agent, reason: checked.reason, mode, cwd });
@@ -6987,7 +7147,15 @@ ${lines.join("\n")}${await inventorySuffix()}` }],
           DEFAULT_WATCHDOG_MS,
           dispatchModel,
           effort,
-          { ...extras, taskId: preallocatedId, worktree: slotWorktree, requestedModel, brief: slotTask }
+          {
+            ...extras,
+            taskId: preallocatedId,
+            worktree: slotWorktree,
+            requestedModel,
+            brief: slotTask,
+            extensions: normalizePiExtensions(rawExtensions),
+            noExtensions
+          }
         );
         if (boardFile) task.boardFile = boardFile;
         slots.push({ index, agent, task, mode, cwd });
@@ -7278,7 +7446,7 @@ ${receipt}` : content || receipt;
 }
 
 // src/index.ts
-var SKILL_PATH = fileURLToPath3(new URL("../skills/external-agent/SKILL.md", import.meta.url));
+var SKILL_PATH = fileURLToPath4(new URL("../skills/external-agent/SKILL.md", import.meta.url));
 function index_default(pi) {
   registerHubTools(pi);
   pi.on("resources_discover", () => ({ skillPaths: [SKILL_PATH] }));

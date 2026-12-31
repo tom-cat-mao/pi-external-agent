@@ -48,7 +48,21 @@ non-default modes also need a trusted startup directory.
 
 ## pi extensions
 
-On `pi`, `--no-extensions` is the default so a child cannot dispatch grandchildren on its own. In `mode: "write"` or `"yolo"`, pass `noExtensions: false` to load pi's configured extensions (web search, etc.), and/or `extensions: ["<path-or-builtin:name>"]` to pass explicit `-e` entries; explicit `-e` entries also load alongside `--no-extensions` when `noExtensions` is left true. Both options refuse on non-pi agents and in `readonly`, which pins `--tools read,grep,find,ls` and would filter extension tools out. Dialog UI requests from loaded extensions are answered `cancelled`.
+`extensions` and `noExtensions` are `pi`-only (`external_agent_start` and per-slot in `external_agent_compare`). `noExtensions: false` and non-empty `extensions` run in `write`/`yolo` and are refused in `readonly` (`noExtensions: true` and `extensions: []` are no-ops). By default `pi` spawns with `--no-extensions`, which turns off discovery and configured/built-in extensions, so a child cannot dispatch grandchildren through `external_agent_*`.
+
+Pick by intent (pi has no OS sandbox: `write` and `yolo` both give full `bash`/`edit`/`write`):
+
+- **Give pi its normal configured extensions (web search, etc.): pass `noExtensions: false` and omit `extensions`.** This omits `--no-extensions` and loads pi's discovered extensions (`~/.pi/agent/extensions`), `settings.json` `extensions`/package extensions, and built-ins. Trade-off: if `pi-external-agent` is among configured packages, the child also loads it and gets its own `external_agent_*` tools on a fresh registry outside the parent's cwd conflict checks — tell the child in `task` not to delegate.
+- **Load only specific extensions without pi's configured set: pass `extensions: [...]` and leave `noExtensions` at its default (`true`).** Child argv then has `--no-extensions` next to `-e <entry>`. That pairing is intentional, documented pi behavior: `--no-extensions` disables discovery, configured and built-in extensions, while explicit `-e` paths still load (pi dedupes canonical paths, so combining with `noExtensions: false` never double-loads a file). Prefer `builtin:<name>` (e.g. `builtin:mcp`) or absolute paths.
+
+Rules and limits:
+
+- **`readonly` refuses `noExtensions: false` and non-empty `extensions`.** `--tools read,grep,find,ls` hides non-allowlisted tools, but extension code runs unsandboxed at load and in hooks and can shadow an allowlisted name like `read`. Do not pass off `pi` `write` with "please don't edit" instructions as read-only. For harness-enforced read-only web research use `agent: "qoder"`, `mode: "readonly"` (pins `Read,Grep,Glob,WebSearch,WebFetch`).
+- **Paths and sources:** entries are trimmed and exact-deduped; `[]` means omitted. Local paths (anything without `npm:`, `git:`, `github:`, `http:`, `https:`, `ssh:`, `builtin:` prefixes — use `git:` or `https:` prefixes for git URLs, not bare `git@...` scp syntax) are existence-checked files or directories (`~` and `~/` expand, `file://` works). Relative paths resolve against the task's child cwd (`isolate` worktree root, not caller cwd); preflight runs before worktree creation against source repo root `worktree.base`, and untracked files in a subdirectory aren't copied into a fresh worktree — prefer tracked repo-root-relative paths or absolute paths with `isolate`. `builtin:` names and `npm:`/`git:` sources are resolved by pi itself; package sources can fetch over the network at startup and add a warning event.
+- **Startup timing:** the driver probes `get_state` (5s, best-effort) then queues `prompt` on stdin until pi's RPC reader attaches. Prompt response timeout is 120s when extensions are opted in (`noExtensions: false` or non-empty `extensions`), 20s otherwise.
+- **`--no-extensions` does not disable skills or prompt context:** skills, prompt templates, `AGENTS.md` and `APPEND_SYSTEM.md` still load, so child prompts may mention tools that are disabled.
+- **Startup failures and runtime errors:** missing local paths fail pre-spawn with `Refused:`. Broken extension code, unknown `builtin:` names, or two extensions registering the same tool/flag name fail pi startup (`exit 1`), with pi's stderr surfaced in `spawn error`/`stderr` and attempted `argv` in the receipt. Runtime `extension_error` frames surface as non-fatal warnings.
+- **Dialog UI:** once RPC reads stdin, dialog methods (`select`/`confirm`/`input`/`editor`) are answered `cancelled` and other UI messages ignored. Dialogs fired during `session_start` run before pi attaches stdin (upstream `earendil-works/pi#12147`): an extension awaiting a dialog there can hang or exit startup.
 
 ## Permission tiers
 
@@ -107,26 +121,43 @@ Both need the agent's persistent session; all seven agents have one.
 
 ## Relay
 
-`external_agent_follow_up` with `fromTaskId` injects another task's settled answer
-into a live session, wrapped in the `relay-envelope` template: `offset` picks the
-start byte, `length` the excerpt bytes (default 4000, max 16000), and `purpose`
-(`reproduce` | `combine` | `challenge`) states the intent. Delivery is steer for a
-running task, follow-up for a settled-alive session, refusal otherwise; chains cap
-at two hops.
+`external_agent_follow_up` with `fromTaskId` wraps a window of another task's
+answer in `relay-envelope` (resolved against the target's cwd) and delivers it to
+an existing session — it never spawns a new task, and `message` is ignored (the
+receipt notes this). `purpose` is `reproduce` | `combine` | `challenge` (default
+`combine`); `offset` defaults to byte 0 and `length` to 4000 bytes (clamped
+1–16000).
+
+- Source: `running` or `stopped` refuses; `done` or `failed` works if the excerpt
+  at `offset` is non-empty (archived sources also obey the recall line cap).
+  Self-relay refuses.
+- Target: must be a persistent session supporting the delivery channel. A
+  `running` target gets `steer` (refused if steering is unsupported, unavailable
+  or rejected); any non-running target gets `followUp` as a new turn in its same
+  session, refused if the session was reclaimed.
+- Hops: refused when `source.relayDepth >= 2` (fresh tasks start at 0); target hop
+  becomes `max(target.relayDepth, source.relayDepth + 1)`, so chains from fresh
+  tasks cap at 2 hops.
 
 ## verify, isolate, notify, watchdog
 
-- `verify: {command, timeoutSeconds?}` runs the command after settle to done and
-  reports its exit code plus an output tail — a mechanical check, no verdict.
+- `verify: {command, timeoutSeconds?}` runs the command via `pi.exec` after settle
+  to done (`timeoutSeconds` default 120s, uncapped by the hub) and reports its exit
+  code plus `outputTail` (first ≤1,500 chars of output, not the end) — a mechanical check, no verdict. A
+  `verify-report` worker's suggested command is the fallback, skipped on readonly.
 - `isolate: true` runs the worker in a fresh git worktree
-  `<repo>/.external-agent/worktrees/<taskId>` on branch `ea-<taskId>`; a non-git cwd
-  is refused, and the hub never merges or deletes it.
+  `<git-root>/.external-agent/worktrees/<taskId>` on branch `ea-<taskId>`; a non-git cwd
+  is refused, and the hub never merges or deletes retained worktrees (only cleans
+  up a failed `git worktree add`).
 - `notify` — `steer` (default) interrupts at the end of the current tool batch,
   `followUp` when you are idle, `nextTurn` on the user's next message, `off` never
   (poll `external_agent_status`).
-- `watchdog` — minutes of no activity before a stall notice (default 15; `0`
-  disables). `notify: "off"` suppresses delivery only; the wait tool still returns
-  early on a stall.
+- `watchdog` — minutes of quiet before a stall notice (default 15; `0` disables
+  both quiet and struggling detection). Quiet adapts to 8× the median meaningful
+  gap (3m floor, `watchdog` ceiling) once 5 gaps are measured; *struggling* is 5m
+  without message/reasoning/tool while noise events arrive. Notices cap at 3 per
+  streak. `notify: "off"` suppresses push delivery only; `external_agent_wait`
+  still returns early once every running watched task is stalled.
 
 Runtime details — supported levels, refusal reasons, live receipts — also surface via
 dispatch refusal messages and `external_agent_status`.
