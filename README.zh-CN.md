@@ -8,13 +8,13 @@
 
 ```bash
 # 预编译锁定版（推荐，pi update 不动 tag）；滚动版 @pi-package 用 pi update --extensions 更新
-pi install git:github.com/tom-cat-mao/pi-external-agent@pi-v0.13.0
+pi install git:github.com/tom-cat-mao/pi-external-agent@pi-v0.13.1
 pi install git:github.com/tom-cat-mao/pi-external-agent@pi-package
 # 源码 tag（走源码：pi 加载 TS 源码，非预编译 JS）
-pi install git:github.com/tom-cat-mao/pi-external-agent@v0.13.0
+pi install git:github.com/tom-cat-mao/pi-external-agent@v0.13.1
 ```
 
-要求 pi ≥ 0.85，以及按需安装的各 agent CLI（不需要全部装齐）。切换渠道（如从 `@v0.11.0` 或 `@main` 换到 `@pi-v0.13.0`）：先运行 `pi remove <旧来源>`，再 `pi install <新来源>`，并用 `pi list` 核对。Qoder 需要 `qodercli` 在 `PATH` 上并已登录；steer 还要求 CLI 声明的稳定版本 ≥ 1.2.6（见 [docs/qoder.md](docs/qoder.md)）。dsh 直接使用你自己的 dsh 环境（`~/.dsh`）；每次派发通过一份作用域内的 permission overlay 锁定档位，readonly/write 在无法证明权限边界时会拒绝启动。Models 页里的 provider 配置不适用于这些运行；web profile 里装的插件需用 `dsh plugin --profile acp add <pkg>` 才能进入扩展所用的 profile。旧布局遗留的 `~/.dsh-external-agent` 目录无人引用，可安全删除。
+要求 pi ≥ 0.85，以及按需安装的各 agent CLI（不需要全部装齐）。切换渠道（如从 `@v0.11.0` 或 `@main` 换到 `@pi-v0.13.1`）：先运行 `pi remove <旧来源>`，再 `pi install <新来源>`，并用 `pi list` 核对。Qoder 需要 `qodercli` 在 `PATH` 上并已登录；steer 还要求 CLI 声明的稳定版本 ≥ 1.2.6（见 [docs/qoder.md](docs/qoder.md)）。dsh 直接使用你自己的 dsh 环境（`~/.dsh`）；每次派发通过一份作用域内的 permission overlay 锁定档位，readonly/write 在无法证明权限边界时会拒绝启动。Models 页里的 provider 配置不适用于这些运行；web profile 里装的插件需用 `dsh plugin --profile acp add <pkg>` 才能进入扩展所用的 profile。旧布局遗留的 `~/.dsh-external-agent` 目录无人引用，可安全删除。
 
 发布：推送 `vX.Y.Z` tag 会发布预编译 `pi-package` 分支、`pi-vX.Y.Z` 安装 tag 与 GitHub Release，详见 [docs/release.md](docs/release.md)。
 
